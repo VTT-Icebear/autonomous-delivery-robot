@@ -1,0 +1,13 @@
+# Python virtual environments & bytecode (NEVER push .venv to GitHub!)
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
