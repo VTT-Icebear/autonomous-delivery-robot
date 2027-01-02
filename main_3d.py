@@ -17,7 +17,7 @@ Controls:
 - WASD / Arrows           : Manual wheel control (switches to Manual mode)
 - + / - / 0               : Adjust encoder noise alpha / toggle ideal (0.00)
 - L                       : Toggle 3D LiDAR rays
-- F                       : Switch wall correction and restart with the same seed and noise
+- F                       : Switch between wall EKF and encoders, restart the same trial
 - R / N                   : Reset / New random seed
 - Space / Enter           : Pause-Resume / Single-step 1 tick while paused
 - Esc                     : Quit
@@ -77,7 +77,7 @@ def parse_args() -> argparse.Namespace:
         default=config.ENCODER_NOISE_DEFAULT,
         help="Wheel encoder noise alpha (default: 0.01; 0 for ideal)",
     )
-    parser.add_argument("--odometry-only", action="store_true", help="Disable wall corrections")
+    parser.add_argument("--odometry-only", action="store_true", help="Use wheel odometry without the wall EKF")
     return parser.parse_args()
 
 
@@ -609,6 +609,7 @@ class DeliveryRobot3DApp:
         )
         self.hud_telemetry = Text(
             text="",
+            use_tags=False,  # Preserve the '<' in measurements such as '<0.1 mm'.
             position=(tl.x + 0.030, tl.y - 0.064),
             scale=0.70,
             color=rgb(218, 228, 240),
@@ -625,7 +626,7 @@ class DeliveryRobot3DApp:
             position=(bl.x + 0.018, bl.y + 0.015, 0.1),
         )
         Text(
-            text="[Drag/Scroll] Orbit  |  [C] Camera  |  [M] Auto  |  [WASD] Drive  |  [+/-/0] Noise  |  [F] Walls + reset  |  [L] Rays  |  [R/N] Reset/Seed  |  [Space/Enter] Pause/Step",
+            text="[Drag/Scroll] Orbit  |  [C] Camera  |  [M] Auto  |  [WASD] Drive  |  [+/-/0] Noise  |  [F] EKF + reset  |  [L] Rays  |  [R/N] Reset/Seed  |  [Space/Enter] Pause/Step",
             position=(bl.x + 0.028, bl.y + 0.045),
             scale=0.64,
             color=rgb(178, 192, 212),
@@ -688,7 +689,7 @@ class DeliveryRobot3DApp:
             path_str = f"{self.robot.get_remaining_path_length():.2f} m"
 
         est_d, real_d = goal_distances(self.true_pose, self.robot)
-        mode = "walls + odo" if self.robot.wall_correction else "odo only"
+        mode = f"EKF rays {self.robot.last_wall_count}" if self.robot.wall_correction else "odo only"
         self.hud_telemetry.text = (
             f"SEED #{self.seed}   |   STATUS: {status}\n"
             f"Camera: {self.CAMERA_MODES[self.cam_idx]}   |   Noise: {noise_str} [{mode}]\n"

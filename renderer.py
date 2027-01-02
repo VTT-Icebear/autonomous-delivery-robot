@@ -820,7 +820,7 @@ class Renderer:
         show_rays: bool,
         true_pose: Pose,
     ) -> None:
-        mode = "WALLS + ODOM" if robot.wall_correction else "ODOM ONLY"
+        mode = f"EKF RAYS {robot.last_wall_count}" if robot.wall_correction else "ODOM ONLY"
         card = self._draw_card(x, y, w, h, f"MAP & A*  /  {mode}")
         stats = robot.get_map_stats()
         total = max(1, stats["total"])
@@ -904,7 +904,7 @@ class Renderer:
         controls = [
             ("M / Click", "Auto A* / Custom target"),
             ("WASD", "Manual wheel override"),
-            ("F", "Switch wall correction + reset"),
+            ("F", "Switch EKF / odometry + reset"),
             ("+ / - / 0", "Encoder noise / Ideal"),
             ("L / R / N", "Rays / Reset / New seed"),
             ("Space / Ent", "Pause / Step 1 tick"),

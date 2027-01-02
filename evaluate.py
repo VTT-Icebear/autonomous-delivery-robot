@@ -3,9 +3,11 @@
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import csv
+import math
 import sys
 
 import config
+from kinematics import wrap_angle
 from robot import Robot
 from simulation import advance, goal_distances
 from world import TrueWorld, world_to_cell
@@ -32,10 +34,17 @@ def run(case):
     pose = world.get_start_pose()
     robot = Robot(pose, world.goal_cell, world.get_known_walls(), wall_correction=use_walls)
     contacts = scan_stops = 0
+    position_sq = heading_sq = peak = 0.0
     for step in range(1, round(60 / config.DT) + 1):
         pose, _, _, hit, _ = advance(world, robot, pose, noise, auto=True)
         contacts += int(hit)
         scan_stops += int(robot.last_scan_stop)  # post-motion replanning may change status
+        # Score the entire trajectory, even when the same goal tolerance is met.
+        est = robot.est_pose
+        drift = math.hypot(est.x - pose.x, est.y - pose.y)
+        peak = max(peak, drift)
+        position_sq += drift ** 2
+        heading_sq += wrap_angle(est.theta - pose.theta) ** 2
         if robot.status == "GOAL_REACHED":
             break  # NO_PATH can be transient while the grid is still changing.
 
@@ -45,6 +54,9 @@ def run(case):
                 estimate_m=round(estimated, 6), within_12cm=int(actual <= config.GOAL_TOLERANCE),
                 in_cell=int(world_to_cell(pose.x, pose.y) == world.goal_cell),
                 hit_ticks=contacts, scan_stop_ticks=scan_stops, plans=robot.replan_count,
+                pos_rmse_m=round(math.sqrt(position_sq / step), 9),
+                yaw_rmse_deg=round(math.degrees(math.sqrt(heading_sq / step)), 7),
+                peak_drift_m=round(peak, 9),
                 false_cells=int(((robot.robot_map == config.CELL_OCCUPIED) & (world.true_grid == 0)).sum()))
 
 

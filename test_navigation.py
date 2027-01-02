@@ -48,21 +48,27 @@ class NavigationTests(unittest.TestCase):
         for robot in (self.robot, twin):
             robot.update_odometry(0.8, 1.0)
             before = vars(robot.est_pose).copy()
+            predicted_cov = robot.pose_cov.copy()
             robot.update_map([])
             self.assertEqual(vars(robot.est_pose), before)
+            np.testing.assert_array_equal(robot.pose_cov, predicted_cov)
             self.assertEqual(robot.get_map_stats()["discovered_obs"], 0)
             robot.plan_path()
         self.assertEqual(twin.path_cells, self.robot.path_cells)
         np.testing.assert_array_equal(twin.robot_map, self.robot.robot_map)
 
-    def test_wall_measurement_only_corrects_observed_axis(self):
+    def test_perpendicular_wall_with_equal_independent_uncertainties(self):
         robot = self.robot
         robot.est_pose = Pose(0.77, 0.76, 0)
+        # The old 50/50 result is valid when Pxx equals the range variance.
+        robot.pose_cov = np.eye(3) * config.WALL_RANGE_STD ** 2
         robot.update_map([RayReading(math.pi, 0.25, True)])
         self.assertAlmostEqual(robot.est_pose.x, 0.76)
         self.assertAlmostEqual(robot.est_pose.y, 0.76)
+        self.assertAlmostEqual(robot.est_pose.theta, 0.0)
+        self.assertAlmostEqual(robot.pose_cov[0, 0], config.WALL_RANGE_STD ** 2 / 2, places=14)
         robot.wall_correction = False
-        robot.update_map([RayReading(math.pi, 0.25, True)])
+        robot.update_map([RayReading(math.pi, 0.24, True)])
         self.assertAlmostEqual(robot.est_pose.x, 0.76)
 
     def test_max_range_includes_partial_last_step(self):
@@ -206,6 +212,37 @@ class NavigationTests(unittest.TestCase):
         self.assertNotIn((3, 1), r.path_cells)
         r.compute_wheel_commands(manual_cmd=(-0.1, 0.0))
         self.assertFalse(r.last_scan_stop)
+
+    def test_blocked_first_leg_can_revisit_skipped_centre_only_once(self):
+        r = Robot(self.start, (5, 1), self.world.get_known_walls())
+        self.assertTrue(r.plan_path())
+        self.assertEqual(r.waypoint_idx, 1)
+        original_map = r.robot_map.copy()
+        r.est_pose = Pose(0.92, 0.75, 0.0)
+        r.last_rays = [RayReading(0, 0.18, True)]
+        self.assertEqual(r.compute_wheel_commands()[:2], (0, 0))
+        reason = r.check_replan_reason()
+        self.assertEqual(reason, "Recenter after scan stop")
+        self.assertTrue(r.plan_path(reason))
+        self.assertEqual(r.waypoint_idx, 0)
+        self.assertEqual(r.path_world[0], (0.75, 0.75))
+        # After following the centre waypoint, the same stop cannot loop.
+        r.est_pose = Pose(0.75, 0.75, 0.0)
+        r.compute_wheel_commands()
+        self.assertEqual(r.waypoint_idx, 1)
+        r.est_pose = Pose(0.92, 0.75, 0.0)
+        r.compute_wheel_commands()
+        self.assertIsNone(r.check_replan_reason())
+        np.testing.assert_array_equal(r.robot_map, original_map)
+
+    def test_corner_after_sharp_replan_recovers_without_contact(self):
+        for seed, noise in ((263, 0.06), (395, 0.01)):
+            with self.subTest(seed=seed, noise=noise):
+                result = run((seed, noise, True))
+                self.assertEqual(result["status"], "GOAL_REACHED")
+                self.assertEqual(result["within_12cm"], 1)
+                self.assertEqual(result["hit_ticks"], 0)
+                self.assertEqual(result["false_cells"], 0)
 
     def test_local_steering_turns_away_and_leaves_distant_hits_alone(self):
         r = Robot(self.start, (5, 1), self.world.get_known_walls())

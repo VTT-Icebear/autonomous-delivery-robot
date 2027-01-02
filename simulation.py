@@ -12,7 +12,7 @@ def observe(world: TrueWorld, robot: Robot, pose: Pose, left: float, right: floa
     """Sense, update the estimate and map, then plan for the next movement."""
     encoders = world.read_encoders(left, right, noise_alpha=noise)
     rays = world.cast_rays(pose)
-    robot.update_odometry(*encoders)
+    robot.update_odometry(*encoders, noise_alpha=noise)
     robot.update_map(rays)
     if auto:
         reason = robot.check_replan_reason()

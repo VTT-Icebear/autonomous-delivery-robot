@@ -44,6 +44,7 @@ K_V: float = 2.0               # Proportional gain for linear speed
 K_OMEGA: float = 3.2           # Proportional gain for angular rate
 ROTATE_THRESHOLD: float = 0.35 # rad (~20 deg): rotate in place if |angle_err| > this
 WAYPOINT_TOLERANCE: float = 0.10  # metres: advance to next intermediate A* waypoint
+REPLAN_CENTER_RADIUS: float = 0.14  # metres: skip the first cell centre when already close
 GOAL_TOLERANCE: float = 0.12      # metres: evaluation radius around the centre of G
 STOP_RADIUS: float = 0.06         # stop on the estimate, leaving room for odometry error
 OFF_PATH_REPLAN_DIST: float = 0.85  # metres: trigger replan if robot drifts far off path
@@ -60,6 +61,11 @@ ENCODER_NOISE_MAX: float = 0.25      # Max adjustable noise level
 ENCODER_BIAS_RATIO: float = 0.01     # Tiny systematic right-wheel bias = ratio * alpha
                                      # (models slight wheel diameter mismatch; 0 when alpha=0)
 
+# EKF model assumptions only. These do not change the simulated sensor data.
+WHEEL_MODEL_STD: float = 0.01       # additional uncertainty per metre of wheel travel
+WALL_RANGE_STD: float = 0.001       # assumed 1 mm standard deviation for a wall match
+WALL_MATCH_MARGIN: float = 0.08     # geometric limit in metres, independent of mapping
+
 # ---------------------------------------------------------------------------
 # 3c. Range Sensor & Occupancy Grid Parameters (R3 — Sensing & Mapping)
 # ---------------------------------------------------------------------------
@@ -69,7 +75,7 @@ CELL_OCCUPIED: int = 1
 
 SENSOR_NUM_RAYS: int = 24            # Number of range rays around the robot
 SENSOR_MAX_RANGE: float = 2.50       # Maximum sensor detection range (metres)
-FACE_MARGIN: float = 0.04            # metres: maximum accepted offset from a grid face
+FACE_MARGIN: float = 0.04            # metres: cell-face tolerance for mapping
 SENSOR_RAY_STEP: float = 0.04        # Ray-marching step size (metres, << CELL_SIZE)
 
 # Local avoidance during A* driving. Distances are measured from the robot centre.

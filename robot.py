@@ -3,8 +3,8 @@
 STRICT SEPARATION RULE:
 - Notice this module does NOT import `world.py` and NEVER receives `TrueWorld` or `true_pose`.
 - At initialization, the robot receives ONLY `start_pose`, `goal_cell`, and a copy of `known_walls`.
-- Every tick, it updates its belief (`est_pose`, `robot_map`) strictly from sensor data,
-  plans on `robot_map`, and drives from `est_pose`.
+- Every tick, it updates its belief from sensor data, plans on `robot_map`,
+  and drives from `est_pose`. The EKF knows the configured encoder noise level.
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ from typing import NamedTuple, Protocol, Sequence
 import numpy as np
 
 import config
+import ekf
 from grid import ray_cells
 from kinematics import (
     Pose,
-    wrap_angle,
     forward_kinematics,
     go_to_point_controller,
     inverse_kinematics,
@@ -38,7 +38,6 @@ class SurfaceHit(NamedTuple):
     cell: tuple[int, int]
     axis: str       # x for a vertical face, y for a horizontal face
     line: float     # coordinate of the grid line in metres
-    offset: float   # line minus the predicted endpoint coordinate
     along: float    # coordinate parallel to the face
 
 
@@ -63,6 +62,8 @@ class Robot:
 
         # R2: Wheel odometry predicts the pose. Optional wall readings refine it.
         self.est_pose: Pose = Pose(start_pose.x, start_pose.y, start_pose.theta)
+        self.pose_cov = np.zeros((3, 3))  # start pose is given exactly
+        self.last_wall_count = 0
         self.last_v_l_enc: float = 0.0
         self.last_v_r_enc: float = 0.0
 
@@ -79,6 +80,7 @@ class Robot:
         self.path_cells: list[tuple[int, int]] = []
         self.path_world: list[tuple[float, float]] = []
         self.waypoint_idx: int = 0
+        self._skipped_start = False
         self.replan_count: int = 0
         self.last_replan_reason: str = "Waiting to plan"
         self.status = "NAVIGATING"
@@ -102,6 +104,7 @@ class Robot:
         self.path_cells = []
         self.path_world = []
         self.waypoint_idx = 0
+        self._skipped_start = False
         self.status = status
         self.last_replan_reason = reason
 
@@ -131,6 +134,8 @@ class Robot:
             self.goal_xy = self._cell_to_world(*goal_cell)
 
         self.est_pose = Pose(start_pose.x, start_pose.y, start_pose.theta)
+        self.pose_cov.fill(0)
+        self.last_wall_count = 0
         self.last_v_l_enc = 0.0
         self.last_v_r_enc = 0.0
         self.robot_map = self._init_occupancy_grid()
@@ -142,6 +147,7 @@ class Robot:
         self.path_cells = []
         self.path_world = []
         self.waypoint_idx = 0
+        self._skipped_start = False
         self.replan_count = 0
         self.last_replan_reason = "Waiting to plan"
         self.status = "NAVIGATING"
@@ -154,8 +160,14 @@ class Robot:
         v_l_enc: float,
         v_r_enc: float,
         dt: float = config.DT,
+        *,
+        noise_alpha: float = config.ENCODER_NOISE_DEFAULT,
     ) -> Pose:
-        """Dead-reckoning pose update from noisy wheel encoder readings."""
+        """Predict from measured wheel speeds. Only the EKF needs covariance."""
+        if self.wall_correction:
+            self.pose_cov = ekf.predict_covariance(
+                self.pose_cov, self.est_pose.theta, v_l_enc * dt, v_r_enc * dt, noise_alpha
+            )
         self.last_v_l_enc = v_l_enc
         self.last_v_r_enc = v_r_enc
         self.est_pose = forward_kinematics(
@@ -170,7 +182,8 @@ class Robot:
     # -----------------------------------------------------------------------
     # R3: Occupancy Grid Mapping from Range Sensor Rays
     # -----------------------------------------------------------------------
-    def _surface_hit(self, ray: RayMeasurement) -> SurfaceHit | None:
+    def _surface_hit(self, ray: RayMeasurement,
+                     margin: float = config.FACE_MARGIN) -> SurfaceHit | None:
         """Estimate which cell face a hit enters, using only range and estimated pose.
 
         Ignore glancing hits, where a small bearing error changes the target cell.
@@ -183,58 +196,61 @@ class Robot:
         size = self.cell_size
         i, j = round(x / size), round(y / size)
         ex, ey = i * size - x, j * size - y
-        if abs(ex) <= config.FACE_MARGIN < abs(ey) and abs(dx) > 0.15:
+        if abs(ex) <= margin < abs(ey) and abs(dx) > 0.15:
             cell = (i if dx > 0 else i - 1, math.floor(y / size))
-            return SurfaceHit(cell, 'x', i * size, ex, y)
-        if abs(ey) <= config.FACE_MARGIN < abs(ex) and abs(dy) > 0.15:
+            return SurfaceHit(cell, 'x', i * size, y)
+        if abs(ey) <= margin < abs(ex) and abs(dy) > 0.15:
             cell = (math.floor(x / size), j if dy > 0 else j - 1)
-            return SurfaceHit(cell, 'y', j * size, ey, x)
+            return SurfaceHit(cell, 'y', j * size, x)
         return None
 
-    def _correct_from_walls(self, rays: Sequence[RayMeasurement]) -> None:
-        """Combine wheel prediction and observations of known straight walls.
+    def _first_visible_hit(self, ray: RayMeasurement, distance: float,
+                           target: tuple[int, int]) -> bool:
+        """Reject a landmark behind a nearer wall or a previously mapped crate."""
+        pose = self.est_pose
+        angle = pose.theta + ray.rel_angle
+        for col, row, _, _ in ray_cells(
+            pose.x, pose.y, math.cos(angle), math.sin(angle),
+            distance, self.cell_size / 2, self.cell_size
+        ):
+            if not self._in_bounds(col, row):
+                return False
+            if self.robot_map[row, col] == config.CELL_OCCUPIED:
+                return (col, row) == target
+        return False
 
-        Two hits on the same wall give a heading observation. A vertical wall
-        measures x and a horizontal wall measures y. Use equal weights and
-        keep the wheel prediction on axes without an observation.
-        """
-        groups = {}
+    def _correct_from_walls(self, rays: Sequence[RayMeasurement]) -> None:
+        """Match visible wall faces, then correct x, y and heading together."""
+        groups: dict[tuple[str, float], list[tuple[float, ekf.WallReading]]] = {}
         for ray in rays:
-            face = self._surface_hit(ray) if ray.hit else None
+            if not ray.hit:
+                continue
+            face = self._surface_hit(ray, config.WALL_MATCH_MARGIN)
             if face is None:
                 continue
             col, row = face.cell
-            if self._in_bounds(col, row) and self.known_walls[row, col]:
-                groups.setdefault((face.axis, face.line), []).append((face.along, face.offset, ray))
+            if not self._in_bounds(col, row) or not self.known_walls[row, col]:
+                continue
+            h, jacobian = ekf.wall_range(self.est_pose, ray.rel_angle, face.axis, face.line)
+            if h <= 0 or abs(ray.distance - h) > config.WALL_MATCH_MARGIN:
+                continue
+            if not self._first_visible_hit(ray, h, face.cell):
+                continue
+            reading = ekf.WallReading(ray.distance - h, jacobian)
+            groups.setdefault((face.axis, face.line), []).append((face.along, reading))
 
-        turns = []
-        for (axis, _), points in groups.items():
-            lo = min(points, key=lambda p: p[0])
-            hi = max(points, key=lambda p: p[0])
-            span = hi[0] - lo[0]
-            if span >= self.cell_size / 2:
-                tilt = math.atan2(hi[1] - lo[1], span)
-                turns.append(-tilt if axis == 'x' else tilt)
-
-        if not groups:
-            return
-        # Do not mutate the encoder-only prediction returned by update_odometry.
-        pose = Pose(self.est_pose.x, self.est_pose.y, self.est_pose.theta)
-        if turns:
-            pose.theta = wrap_angle(pose.theta + 0.5 * sum(turns) / len(turns))
-
-        corrections = {'x': [], 'y': []}
-        for (axis, line), points in groups.items():
-            for _, _, ray in points:
-                angle = pose.theta + ray.rel_angle
-                endpoint = (pose.x + ray.distance * math.cos(angle) if axis == 'x'
-                            else pose.y + ray.distance * math.sin(angle))
-                corrections[axis].append(line - endpoint)
-        if corrections['x']:
-            pose.x += 0.5 * sum(corrections['x']) / len(corrections['x'])
-        if corrections['y']:
-            pose.y += 0.5 * sum(corrections['y']) / len(corrections['y'])
-        self.est_pose = pose
+        # Keep at most two separated observations of each wall line. This
+        # limits repeated evidence while retaining information about heading.
+        selected = []
+        for points in groups.values():
+            low, high = min(points), max(points)
+            if high[0] - low[0] >= self.cell_size / 2:
+                selected.extend((low[1], high[1]))
+            else:
+                # Prefer the ray closest to perpendicular to this wall.
+                selected.append(min(points, key=lambda p: abs(p[1].jacobian[2]))[1])
+        self.last_wall_count = len(selected)
+        self.est_pose, self.pose_cov = ekf.correct(self.est_pose, self.pose_cov, selected)
 
     def _mapping_hit(self, rays: Sequence[RayMeasurement], index: int,
                      dx: float, dy: float) -> tuple[int, int] | None:
@@ -288,9 +304,16 @@ class Robot:
         """
         if step <= 0:
             raise ValueError("Ray step must be positive")
-        self.last_rays = list(rays)
-        if self.wall_correction:
+        # Repeated identical scans at rest carry no new information in this
+        # simulator. Mapping can still accumulate its usual per-scan evidence.
+        stationary = self.last_v_l_enc == self.last_v_r_enc == 0.0
+        scan = list(rays)
+        repeated = stationary and self.last_rays == scan
+        self.last_rays = scan
+        if self.wall_correction and not repeated:
             self._correct_from_walls(rays)
+        elif not self.wall_correction:
+            self.last_wall_count = 0
         if not self._check_estimate():
             return False  # Do not map a scan projected from inside a known wall.
 
@@ -396,6 +419,14 @@ class Robot:
         if path_is_blocked(self.robot_map, self.path_cells, start_idx=check_from):
             return "Obstacle blocked path"
 
+        # A sharp turn can leave us too close to a corner on the first leg.
+        # Replan from the same cell once, this time visiting its centre.
+        if self.last_scan_stop and self._skipped_start and self.waypoint_idx == 1:
+            x, y = self.est_pose.x, self.est_pose.y
+            if (self._world_to_cell(x, y) == self.path_cells[0]
+                    and math.dist((x, y), self.path_world[0]) > config.REPLAN_CENTER_RADIUS):
+                return "Recenter after scan stop"
+
         # Check if the robot deviated significantly from the active waypoint (e.g. after manual move)
         if self.waypoint_idx < len(self.path_world):
             wx, wy = self.path_world[self.waypoint_idx]
@@ -422,16 +453,10 @@ class Robot:
 
         self.path_cells = cells
         self.path_world = [self._cell_to_world(c, r) for c, r in cells]
-        # Skip index 0 only if we are already close to its center; otherwise finish
-        # centering in cells[0] first so a mid-turn replan never clips a wall corner.
-        if len(cells) > 1:
-            c0x, c0y = self.path_world[0]
-            if math.hypot(c0x - self.est_pose.x, c0y - self.est_pose.y) <= 0.14:
-                self.waypoint_idx = 1
-            else:
-                self.waypoint_idx = 0
-        else:
-            self.waypoint_idx = 0
+        start = self.est_pose.x, self.est_pose.y
+        self._skipped_start = (len(cells) > 1 and
+                               math.dist(start, self.path_world[0]) <= config.REPLAN_CENTER_RADIUS)
+        self.waypoint_idx = 1 if self._skipped_start else 0
         self.status = "NAVIGATING"
         self.last_replan_reason = reason
         return True

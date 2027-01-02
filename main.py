@@ -10,7 +10,7 @@ Controls:
 - WASD / Arrows     : Manual wheel control
 - + / - / 0         : Adjust encoder noise alpha or toggle ideal (0.00)
 - L                 : Toggle laser rays visualization
-- F                 : Switch wall correction and restart with the same seed and noise
+- F                 : Switch between wall EKF and encoders, restart the same trial
 - R                 : Reset robot, odometry, map & planner (same seed)
 - N                 : Generate a new random seed and reset
 - Space / Enter     : Pause-Resume / Single-step 1 tick while paused
@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
         default=config.ENCODER_NOISE_DEFAULT,
         help="Wheel encoder noise alpha (default: 0.01; 0 for ideal odometry)",
     )
-    parser.add_argument("--odometry-only", action="store_true", help="Disable wall corrections")
+    parser.add_argument("--odometry-only", action="store_true", help="Use wheel odometry without the wall EKF")
     return parser.parse_args()
 
 
