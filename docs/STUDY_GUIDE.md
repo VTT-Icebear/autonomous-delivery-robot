@@ -80,20 +80,24 @@ $$\hat{v}_L = v_L + \mathcal{N}(0, \sigma_L^2), \qquad \hat{v}_R = v_R(1 + b_R) 
 
 - Khi đứng yên ($v_L = v_R = 0$) thì $\sigma = 0 \Rightarrow$ không tự trôi.
 - RNG riêng `_encoder_rng` khởi tạo từ `seed + 100003` giúp tái hiện chính xác mọi kịch bản lỗi.
-2. **Dead Reckoning:** Robot đưa $(\hat{v}_L, \hat{v}_R)$ vào chính hàm `forward_kinematics` để cập nhật `est_pose`. Toàn bộ Mapping, A\* và Controller chỉ đọc `est_pose`.
+2. **Dead Reckoning:** Robot đưa $(\hat{v}_L, \hat{v}_R)$ vào chính hàm `forward_kinematics` để cập nhật `est_pose`. A\* tìm đường trên bản đồ của robot từ ô chứa `est_pose`. Bộ điều khiển dùng tư thế này và các tia đo gần nhất.
 3. **Hiệu chỉnh bằng tường đã biết** trong `_correct_from_walls()`. Robot dùng hai tia cách nhau ít nhất 25 cm dọc cùng một đường tường để ước lượng độ nghiêng. Nếu tường đứng mà hai đầu tia có hoành độ khác nhau, góc ước lượng có thể đã lệch. Robot sửa một nửa độ lệch góc, rồi tính lại các điểm chạm. Tường đứng giúp sửa x, tường ngang giúp sửa y. Trục nào thiếu quan sát thì giữ dự đoán từ bánh xe.
 4. **Ví dụ.** Tường ở x = 0,50 m. Robot nghĩ mình ở x = 0,77 m, tia nhìn thẳng sang trái đo được 0,25 m. Phép đo gợi ý x = 0,75 m. Lấy trung bình hai giá trị được x = 0,76 m. Trọng số 1/2 là lựa chọn đơn giản của nhóm. Bộ lọc Kalman đầy đủ còn tính hệ số từ độ bất định. Chạy với `--odometry-only` để xem riêng dự đoán từ bánh xe.
-5. **4 yếu tố làm Drift nhanh hơn:** (1) nhiễu $\alpha$ / bias lớn hơn; (2) quãng đường dài và xoay nhiều; (3) khoảng cách 2 bánh $L$ nhỏ hơn (khuếch đại nhiễu vào $\omega = \frac{v_R-v_L}{L}$); (4) trượt bánh (*wheel slip*) khi đụng vật cản.
+5. **Đọc sai số trên màn hình.** `Drift` là khoảng cách giữa tâm thật và tâm ước lượng tại thời điểm hiện tại. `Peak` giữ giá trị lớn nhất kể từ lúc bắt đầu lượt chạy. Khi sai số nhỏ hơn 0,1 mm, màn hình có thể hiện `<0.1 mm`. Hai số này chỉ phục vụ quan sát.
+6. **Vì sao sai số có thể nhỏ dù encoder có nhiễu?** Tia trong mô phỏng đo khoảng cách hình học lý tưởng. Nếu robot còn thấy đúng tường, mỗi lần hiệu chỉnh kéo dự đoán về gần phép đo. Bấm **F** để đổi chế độ và chạy lại cùng seed, mức nhiễu và trạng thái tạm dừng. Cả bản đồ, đường đi, lịch sử sai số và chuỗi nhiễu đều được đặt lại. Chế độ `ODOM ONLY` vẫn dùng tia để lập bản đồ và tránh vật cản.
+7. **Dấu sửa góc.** Với tường dọc, độ bù $x_{wall}-x_{hit}$ tăng theo $y$ khi góc ước lượng lệch dương. Vì vậy code lấy `-tilt`. Với tường ngang, độ bù theo $y$ giảm theo $x$ nên dùng `+tilt`.
 
 ---
 
 ### Phần 3 (R3) — Cảm biến Tia & Bản đồ Occupancy Grid
-*File:* [`world.py`](../world.py) (`cast_rays`), [`robot.py`](../robot.py) (`update_map`)
+Xem [grid.py](../grid.py), [world.py](../world.py) và [robot.py](../robot.py).
 
-1. **Đo khoảng cách.** Mỗi lần quét có 24 tia quanh thân robot, tầm 2,50 m. Bộ mô phỏng thử từng bước 4 cm và cả đoạn cuối còn dư. Nếu một bước cắt hai đường lưới, bộ mô phỏng kiểm tra cả ô mà tia đi lướt qua trước khi vào ô chéo. Khoảng cách đo dừng ở mặt ô đầu tiên có vật. Robot chỉ nhận góc tương đối, khoảng cách và cờ chạm.
-2. **Gán ô.** Chiếu tia từ tư thế ước lượng. Một điểm chạm gần đúng một đường lưới (sai số tối đa 4 cm) cho biết cạnh ô. Dấu của hướng tia cho biết phía nào là vật. Các điểm sát góc hoặc tia gần song song với cạnh rất dễ nhầm nên không dùng để đánh dấu vật. Ngừng cập nhật khi gặp tường đã biết.
-3. **Ghi điểm.** Mỗi lượt quét chỉ tính mỗi ô một lần. Ô tia đi qua giảm 1 điểm, ô trúng tăng 1 điểm. Nếu cả hai xảy ra thì ưu tiên điểm trúng. Điểm giới hạn trong [−10, 10]. Từ chưa biết, −1 chuyển sang trống và +3 chuyển sang có vật. Muốn đảo trạng thái đã biết cần đạt +5 hoặc −5. Ví dụ, ô đang −10 cần 15 lần trúng liên tiếp để thành +5.
-4. **Giới hạn.** Khoảng cách tia trong mô phỏng rất chính xác. Khi bánh xe bị trượt hoặc sai lệch lớn, robot vẫn có thể nhầm mặt tường, bỏ sót thùng hoặc ghi nhầm một ô trống.
+1. **Tia đi qua ô nào?** Mỗi lượt quét có 24 tia, tầm 2,50 m. `ray_cells()` tính khoảng cách vào và ra từng ô. Nếu một bước cắt hai đường lưới, so sánh `tx` và `ty` để biết ô nào được đi qua trước. Một tia lướt 1 mm trong thùng vẫn có thể chạm thùng. Tia qua đúng đỉnh ô không đi vào hai ô bên. Bước mặc định là 4 cm, giới hạn trên bằng nửa cạnh ô để tránh nhảy qua một ô do làm tròn.
+2. **Tách hai bản đồ.** Bộ mô phỏng dò trên bản đồ thật tới điểm chạm đầu tiên. Robot chỉ nhận góc tương đối, khoảng cách và cờ chạm. Robot dùng lại phép tính hình học từ tư thế ước lượng, dừng ở tường đã biết và không đọc các thùng ẩn.
+3. **Ô có vật.** Nếu hai tia kề nhau chạm gần cùng hoành độ và đủ cách nhau theo chiều dọc trong cùng một hàng, chúng gợi ý một mặt đứng. Lấy hoành độ trung bình rồi tìm vạch lưới gần nhất. Dấu của hướng tia cho biết ô ở phía nào của vạch. Đổi vai trò hai trục cho mặt ngang. Với tia đơn, chỉ chấp nhận điểm chạm gần một cạnh rõ ràng. Ngưỡng 4 cm đo độ lệch đầu tia tới vạch lưới. Sai số vị trí của robot còn phụ thuộc hướng lệch và góc quay.
+4. **Ô trống.** Robot đánh dấu ô chứa tâm ước lượng hợp lệ. Với các ô khác, trung điểm đoạn tia đi trong ô phải cách mọi mép hơn 4 cm mới được tính là bằng chứng trống. Nếu đầu tia có chạm nhưng chưa rõ mặt, riêng tia đó không được xóa ô cuối. Quy tắc này tránh suy ra cả ô trống từ một lần quét lướt góc.
+5. **Ghi điểm.** Mỗi lượt quét tính mỗi ô một lần. Ô trống giảm 1 điểm, ô trúng tăng 1 điểm. Nếu cả hai xảy ra thì ưu tiên điểm trúng. Điểm nằm trong [−10, 10]. Từ chưa biết, −1 chuyển sang trống và +3 chuyển sang có vật. Để đảo trạng thái đã biết cần +5 hoặc −5. Ô đang −10 cần 15 lần trúng liên tiếp để đạt +5.
+6. **Giới hạn.** Khi ước lượng trôi quá xa, hai tia vẫn có thể cùng bị gán sai ô. Tường đã biết luôn được giữ nguyên. Các ngưỡng và cách kết hợp hai tia là lựa chọn triển khai của nhóm.
 
 ---
 
@@ -112,7 +116,17 @@ $$h(n) = \max(\Delta c, \Delta r) + (\sqrt{2} - 1)\min(\Delta c, \Delta r)$$
    - Gọi lại A\* khi: chưa có đường (`Initial plan`), vật cản mới chặn phần đường **phía trước** (`start_idx = waypoint_idx`), hoặc robot lệch xa waypoint (`> 0.85 m`).
    - Xét cả đoạn chéo đi vào waypoint hiện tại. Ví dụ, từ (4, 3) tới (5, 4) phải kiểm tra (5, 3) và (4, 4). Nếu một trong hai ô bị chặn, robot phải tìm đường khác.
    - Khi replan giữa khúc cua, nếu cách tâm `cells[0]` $> 0.14\text{ m}$ thì lái về tâm `cells[0]` trước để không quẹt góc tường.
-   - Khi A\* trả về `None`: đặt `status = "NO_PATH"`, $v_L = v_R = 0$, hiển thị cảnh báo đỏ `NO PATH!`. Nếu bản đồ thay đổi, robot thử tìm đường lại.
+   - Khi A\* không tìm được đường trên bản đồ hiện tại, robot báo `NO_PATH`. Nếu bản đồ thay đổi, robot thử tìm đường lại.
+
+3. **Tránh vật cản ở gần.** Slide 28 và 33 của *Path Planning in AMR* trình bày lực đẩy và việc dùng số đo hiện tại để tránh vật cản. Trong `_avoid_contact()`, nhóm dùng thành phần ngang của lực đẩy để điều chỉnh góc lái tự động. Với tia có góc tương đối $a$ và khoảng cách $d$ dưới 20 cm, lấy $d$ tối thiểu bằng bán kính 16 cm. Thành phần ngang tỉ lệ với $-\sin(a)(1/d - 1/0.20)/d^2$. Vật bên trái làm robot rẽ phải. Tốc độ quay vẫn bị giới hạn. Hệ số 0,10 và các khoảng cách là tham số nhóm chọn.
+
+4. **Kiểm tra lệnh bánh xe.** Dùng động học thuận từ $(0,0,0)$ trong hệ tọa độ robot để dự đoán tâm robot sau 0,02 s. So với các điểm đo $(d\cos a, d\sin a)$ cùng hệ tọa độ. Robot có bán kính 16 cm và chừa thêm 1 cm. Nếu đã ở trong vùng đệm, robot được phép di chuyển ra xa. Chỉ có 24 tia nên vẫn có thể bỏ lọt góc vật cản.
+
+| Trạng thái | Robot biết gì? | Xử lý |
+| --- | --- | --- |
+| `SCAN_STOP` | Có đường trên lưới nhưng bước kế tiếp quá sát một điểm đo. | Dừng lệnh này, tiếp tục quét. Đi tiếp khi an toàn hoặc lập lại đường khi đủ bằng chứng. Nếu kẹt, thử **F** để so sánh từ đầu. |
+| `POSE_INVALID` | Tâm ước lượng rơi vào tường đã biết hoặc ra khỏi lưới. | Tạm ngừng ghi bản đồ và lái tự động. Bấm **R** hoặc lái tay ra bằng **WASD** rồi bấm **M**. |
+| `NO_PATH` | A\* không tìm được đường trên lưới hiện tại. | Kiểm tra ô chặn trên bản đồ robot. Có thể vật cản là thật hoặc được ghi nhầm do drift. |
 
 ---
 
@@ -121,13 +135,13 @@ $$h(n) = \max(\Delta c, \Delta r) + (\sqrt{2} - 1)\min(\Delta c, \Delta r)$$
 ### Theo dõi một bước trong [simulation.py](../simulation.py)
 
 1. Lúc khởi hành, `observe()` đo encoder và quét tia từ vị trí xuất phát. Robot dự đoán tư thế, hiệu chỉnh nếu có tường phù hợp, cập nhật lưới và gọi A\*.
-2. `advance()` gọi `compute_wheel_commands()` để lái tới waypoint theo tư thế ước lượng. `world.step()` dùng tốc độ hai bánh để di chuyển và kiểm tra va chạm.
+2. `advance()` gọi `compute_wheel_commands()` để lái tới waypoint theo tư thế ước lượng và kiểm tra lệnh với các tia gần. `world.step()` dùng tốc độ hai bánh để di chuyển và kiểm tra va chạm.
 3. `observe()` đo lại ngay sau chuyển động, cập nhật tư thế và bản đồ, rồi lập lại đường nếu cần. Lần đo này cũng chuẩn bị cho bước tiếp theo. Nhờ vậy cả hai tư thế và các tia trên màn hình đều cùng thời điểm.
 4. Khi ước lượng cách tâm G tối đa 6 cm, robot dừng. Khoảng cách thật chỉ dùng để hiển thị và kiểm thử với mốc 12 cm. Hai ngưỡng do nhóm chọn. Bấm Space để dừng và Enter để xem từng bước.
 
 ### 5 Câu hỏi Vấn đáp thường gặp
 1. **Forward Kinematics & 2 trường hợp đặc biệt:** Viết công thức $v, \omega, x', y', \theta'$; $v_L = v_R \Rightarrow$ đi thẳng; $v_L = -v_R \Rightarrow$ xoay tại chỗ quanh tâm.
 2. **Tại sao Drift & yếu tố làm trôi nhanh hơn:** Nếu chỉ dùng encoder, sai số tích lũy qua nhiều bước (đặc biệt sai số góc $\Delta\theta$); trôi nhanh hơn khi nhiễu/bias lớn, đi xa & xoay nhiều, $L$ nhỏ, hoặc trượt bánh khi va chạm.
-3. **Tại sao biết ô `FREE`? Ô nào `UNKNOWN`?** Ô `FREE` do tia cảm biến đi xuyên qua mà chưa chạm vật cản; ô `UNKNOWN` do ngoài tầm $2.5\text{ m}$, khuất sau tường/vật cản (*occlusion*), hoặc lọt khe giữa 2 tia ở xa.
-4. **Tại sao A\* chọn đường đó? Không có đường thì sao?** Do tối ưu $f(n)=g(n)+h(n)$ với heuristic Octile admissible trên `robot_map` (coi `FREE` & `UNKNOWN` đi được, chống cắt góc); khi không có đường (`--seed 3 --noise 0`), robot dừng hẳn ($v_L=v_R=0$) và báo `NO PATH!`.
-5. **Trình bày một lần thất bại.** Chạy `python main.py --seed 42 --noise 0.06 --odometry-only`. Đây là thử nghiệm tăng nhiễu lên 6% và tắt hiệu chỉnh bằng tường. Khi bánh xe trượt, encoder vẫn báo chuyển động. Sai số tích lũy làm robot chiếu tia từ tư thế sai. Trong lần chạy kiểm tra, robot báo đã đến vì ước lượng cách đích khoảng 5,8 cm nhưng tâm thật còn cách gần 7 m. Chỉ vào hai giá trị ở thẻ MAP & A* để giải thích tại sao bộ điều khiển ra lệnh dừng. Chạy lại cùng seed và mức nhiễu, bỏ `--odometry-only` để so sánh.
+3. **Tại sao biết ô `FREE`? Ô nào `UNKNOWN`?** Chỉ vào ô có đoạn tia đi qua đủ sâu trước điểm chạm. Các ô khuất sau tường, ngoài tầm, lọt giữa hai tia hoặc chưa đủ bằng chứng có thể còn `UNKNOWN`.
+4. **Tại sao A\* chọn đường đó?** A\* ưu tiên tổng chi phí đã đi và chi phí ước tính còn lại. Robot xem ô chưa biết là có thể đi, kiểm tra cả hai ô kề khi đi chéo. Với `--seed 3 --noise 0`, vật cản thật chặn đường. Khi robot phát hiện chỗ chặn, A\* báo `NO_PATH`.
+5. **Trình bày một lần thất bại.** Chạy `python main.py --seed 42 --noise 0.06 --odometry-only`. Trên lần kiểm thử 60 giây, robot lệch khoảng 19,45 cm và dừng ở `SCAN_STOP`, còn cách đích thật khoảng 5,36 m. Chỉ vào đường tím và các tia cạnh tường để giải thích vì sao A\* vẫn có đường nhưng bánh xe dừng. Bấm **F** để chạy lại từ đầu với hiệu chỉnh tường. Ở cùng mức nhiễu, robot đến cách tâm đích thật khoảng 6 cm. Bấm **Space** rồi **Enter** nếu muốn xem từng bước.
