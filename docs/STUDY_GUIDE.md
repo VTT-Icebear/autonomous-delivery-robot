@@ -81,18 +81,19 @@ $$\hat{v}_L = v_L + \mathcal{N}(0, \sigma_L^2), \qquad \hat{v}_R = v_R(1 + b_R) 
 - Khi đứng yên ($v_L = v_R = 0$) thì $\sigma = 0 \Rightarrow$ không tự trôi.
 - RNG riêng `_encoder_rng` khởi tạo từ `seed + 100003` giúp tái hiện chính xác mọi kịch bản lỗi.
 2. **Dead Reckoning:** Robot đưa $(\hat{v}_L, \hat{v}_R)$ vào chính hàm `forward_kinematics` để cập nhật `est_pose`. Toàn bộ Mapping, A\* và Controller chỉ đọc `est_pose`.
-3. **4 yếu tố làm Drift nhanh hơn:** (1) nhiễu $\alpha$ / bias lớn hơn; (2) quãng đường dài và xoay nhiều; (3) khoảng cách 2 bánh $L$ nhỏ hơn (khuếch đại nhiễu vào $\omega = \frac{v_R-v_L}{L}$); (4) trượt bánh (*wheel slip*) khi đụng vật cản.
+3. **Hiệu chỉnh bằng tường đã biết** trong `_correct_from_walls()`. Robot dùng hai tia cách nhau ít nhất 25 cm dọc cùng một đường tường để ước lượng độ nghiêng. Nếu tường đứng mà hai đầu tia có hoành độ khác nhau, góc ước lượng có thể đã lệch. Robot sửa một nửa độ lệch góc, rồi tính lại các điểm chạm. Tường đứng giúp sửa x, tường ngang giúp sửa y. Trục nào thiếu quan sát thì giữ dự đoán từ bánh xe.
+4. **Ví dụ.** Tường ở x = 0,50 m. Robot nghĩ mình ở x = 0,77 m, tia nhìn thẳng sang trái đo được 0,25 m. Phép đo gợi ý x = 0,75 m. Lấy trung bình hai giá trị được x = 0,76 m. Trọng số 1/2 là lựa chọn đơn giản của nhóm. Bộ lọc Kalman đầy đủ còn tính hệ số từ độ bất định. Chạy với `--odometry-only` để xem riêng dự đoán từ bánh xe.
+5. **4 yếu tố làm Drift nhanh hơn:** (1) nhiễu $\alpha$ / bias lớn hơn; (2) quãng đường dài và xoay nhiều; (3) khoảng cách 2 bánh $L$ nhỏ hơn (khuếch đại nhiễu vào $\omega = \frac{v_R-v_L}{L}$); (4) trượt bánh (*wheel slip*) khi đụng vật cản.
 
 ---
 
 ### Phần 3 (R3) — Cảm biến Tia & Bản đồ Occupancy Grid
 *File:* [`world.py`](../world.py) (`cast_rays`), [`robot.py`](../robot.py) (`update_map`)
 
-1. **`cast_rays` (ở `TrueWorld`):** Bắn **24 tia** $360^\circ$ từ `true_pose`, tầm đo tối đa $2.50\text{ m}$, bước $0.04\text{ m}$. Chỉ trả về `RayReading(rel_angle, distance, hit)` trong hệ quy chiếu robot.
-2. **`update_map` (ở `Robot`):**
-   - Lưới 3 trạng thái: `CELL_UNKNOWN (-1)`, `CELL_FREE (0)`, `CELL_OCCUPIED (1)` (khởi tạo sẵn `known_walls = OCCUPIED`).
-   - Chiếu tia từ `est_pose`: các ô trước điểm chạm $\to$ `free_cells`; ô tại điểm chạm (`hit=True`) $\to$ `hit_cells`. Luôn giữ `known_walls = OCCUPIED` và không đánh dấu `OCCUPIED` lên ô robot đang đứng.
-   - **Bộ lọc chứng cứ log-odds đối xứng (`_evidence` $\in [-10, +10]$):** `free: -1`, `hit: +1`, có độ trễ *hysteresis* (`UNKNOWN → FREE` ở `-1`, `UNKNOWN → OCCUPIED` ở `+3`, `FREE → OCCUPIED` ở `+5`, `OCCUPIED → FREE` ở `-5`) giúp chống nhấp nháy mép vật cản và chống ping-pong cửa hẹp.
+1. **Đo khoảng cách.** Mỗi lần quét có 24 tia quanh thân robot, tầm 2,50 m. Bộ mô phỏng thử từng bước 4 cm và cả đoạn cuối còn dư. Nếu một bước cắt hai đường lưới, bộ mô phỏng kiểm tra cả ô mà tia đi lướt qua trước khi vào ô chéo. Khoảng cách đo dừng ở mặt ô đầu tiên có vật. Robot chỉ nhận góc tương đối, khoảng cách và cờ chạm.
+2. **Gán ô.** Chiếu tia từ tư thế ước lượng. Một điểm chạm gần đúng một đường lưới (sai số tối đa 4 cm) cho biết cạnh ô. Dấu của hướng tia cho biết phía nào là vật. Các điểm sát góc hoặc tia gần song song với cạnh rất dễ nhầm nên không dùng để đánh dấu vật. Ngừng cập nhật khi gặp tường đã biết.
+3. **Ghi điểm.** Mỗi lượt quét chỉ tính mỗi ô một lần. Ô tia đi qua giảm 1 điểm, ô trúng tăng 1 điểm. Nếu cả hai xảy ra thì ưu tiên điểm trúng. Điểm giới hạn trong [−10, 10]. Từ chưa biết, −1 chuyển sang trống và +3 chuyển sang có vật. Muốn đảo trạng thái đã biết cần đạt +5 hoặc −5. Ví dụ, ô đang −10 cần 15 lần trúng liên tiếp để thành +5.
+4. **Giới hạn.** Khoảng cách tia trong mô phỏng rất chính xác. Khi bánh xe bị trượt hoặc sai lệch lớn, robot vẫn có thể nhầm mặt tường, bỏ sót thùng hoặc ghi nhầm một ô trống.
 
 ---
 
@@ -100,6 +101,7 @@ $$\hat{v}_L = v_L + \mathcal{N}(0, \sigma_L^2), \qquad \hat{v}_R = v_R(1 + b_R) 
 *File:* [`planner.py`](../planner.py), [`robot.py`](../robot.py)
 
 1. **Thuật toán A\* (`astar_plan`):**
+   - Slide 18, *Path Planning in AMR*, giới thiệu A\* với $f(n)=g(n)+h(n)$. Trong code, $g$ là chi phí đã đi và $h$ ước lượng phần còn lại. Công thức Octile dưới đây là cách triển khai trong dự án cho lưới 8 hướng. Với không gian trống, đi chéo cho đến khi hết chênh lệch ở một trục rồi đi thẳng sẽ cho chi phí này.
    - **Giả định lạc quan (*optimistic planning*):** đi qua cả `FREE` lẫn `UNKNOWN`, chỉ chặn `OCCUPIED`.
    - **8 hướng + chống cắt góc:** bước thẳng chi phí $1$, chéo $\sqrt{2}$; chỉ đi chéo khi cả 2 ô kề cạnh đều không phải `OCCUPIED`.
    - **Heuristic Octile (admissible & consistent):**
@@ -108,23 +110,24 @@ $$h(n) = \max(\Delta c, \Delta r) + (\sqrt{2} - 1)\min(\Delta c, \Delta r)$$
 
 2. **Replanning & `NO_PATH`:**
    - Gọi lại A\* khi: chưa có đường (`Initial plan`), vật cản mới chặn phần đường **phía trước** (`start_idx = waypoint_idx`), hoặc robot lệch xa waypoint (`> 0.85 m`).
+   - Xét cả đoạn chéo đi vào waypoint hiện tại. Ví dụ, từ (4, 3) tới (5, 4) phải kiểm tra (5, 3) và (4, 4). Nếu một trong hai ô bị chặn, robot phải tìm đường khác.
    - Khi replan giữa khúc cua, nếu cách tâm `cells[0]` $> 0.14\text{ m}$ thì lái về tâm `cells[0]` trước để không quẹt góc tường.
-   - Khi A\* trả về `None`: đặt `status = "NO_PATH"`, $v_L = v_R = 0$, hiển thị cảnh báo đỏ `NO PATH!`.
+   - Khi A\* trả về `None`: đặt `status = "NO_PATH"`, $v_L = v_R = 0$, hiển thị cảnh báo đỏ `NO PATH!`. Nếu bản đồ thay đổi, robot thử tìm đường lại.
 
 ---
 
 ## 3. Luồng 1 Tick & Bộ Trả lời 5 Câu hỏi Vấn đáp Demo
 
-### Luồng 1 tick trong [`main.py`](../main.py) (và [`main_3d.py`](../main_3d.py))
-1. **STAGE 1 — SENSE:** `world.read_encoders(...)` và `world.cast_rays(true_pose)`.
-2. **STAGE 2 — UPDATE BELIEF:** `robot.update_odometry(...)` *(R2)* và `robot.update_map(rays)` *(R3)*.
-3. **STAGE 3 — PLAN:** `robot.check_replan_reason()` $\to$ `robot.plan_path(...)` *(R4)*.
-4. **STAGE 4 — ACT:** `robot.compute_wheel_commands(...)` *(R1 IK trên `est_pose`)* $\to$ `world.step(...)` *(R1 FK + va chạm trên `true_pose`)*.
-5. **STAGE 5 — RENDER:** Vẽ đồng thời True World, Robot's Map, cả 2 pose, tia cảm biến, đường A\* và `SEED`.
+### Theo dõi một bước trong [simulation.py](../simulation.py)
+
+1. Lúc khởi hành, `observe()` đo encoder và quét tia từ vị trí xuất phát. Robot dự đoán tư thế, hiệu chỉnh nếu có tường phù hợp, cập nhật lưới và gọi A\*.
+2. `advance()` gọi `compute_wheel_commands()` để lái tới waypoint theo tư thế ước lượng. `world.step()` dùng tốc độ hai bánh để di chuyển và kiểm tra va chạm.
+3. `observe()` đo lại ngay sau chuyển động, cập nhật tư thế và bản đồ, rồi lập lại đường nếu cần. Lần đo này cũng chuẩn bị cho bước tiếp theo. Nhờ vậy cả hai tư thế và các tia trên màn hình đều cùng thời điểm.
+4. Khi ước lượng cách tâm G tối đa 6 cm, robot dừng. Khoảng cách thật chỉ dùng để hiển thị và kiểm thử với mốc 12 cm. Hai ngưỡng do nhóm chọn. Bấm Space để dừng và Enter để xem từng bước.
 
 ### 5 Câu hỏi Vấn đáp thường gặp
 1. **Forward Kinematics & 2 trường hợp đặc biệt:** Viết công thức $v, \omega, x', y', \theta'$; $v_L = v_R \Rightarrow$ đi thẳng; $v_L = -v_R \Rightarrow$ xoay tại chỗ quanh tâm.
-2. **Tại sao Drift & yếu tố làm trôi nhanh hơn:** Tích phân cộng dồn không có hiệu chỉnh ngoài (đặc biệt sai số góc $\Delta\theta$); trôi nhanh hơn khi nhiễu/bias lớn, đi xa & xoay nhiều, $L$ nhỏ, hoặc trượt bánh khi va chạm.
+2. **Tại sao Drift & yếu tố làm trôi nhanh hơn:** Nếu chỉ dùng encoder, sai số tích lũy qua nhiều bước (đặc biệt sai số góc $\Delta\theta$); trôi nhanh hơn khi nhiễu/bias lớn, đi xa & xoay nhiều, $L$ nhỏ, hoặc trượt bánh khi va chạm.
 3. **Tại sao biết ô `FREE`? Ô nào `UNKNOWN`?** Ô `FREE` do tia cảm biến đi xuyên qua mà chưa chạm vật cản; ô `UNKNOWN` do ngoài tầm $2.5\text{ m}$, khuất sau tường/vật cản (*occlusion*), hoặc lọt khe giữa 2 tia ở xa.
 4. **Tại sao A\* chọn đường đó? Không có đường thì sao?** Do tối ưu $f(n)=g(n)+h(n)$ với heuristic Octile admissible trên `robot_map` (coi `FREE` & `UNKNOWN` đi được, chống cắt góc); khi không có đường (`--seed 3 --noise 0`), robot dừng hẳn ($v_L=v_R=0$) và báo `NO PATH!`.
-5. **Trình bày 1 Failure Case (`--seed 42 --noise 0.06`):** Do drift tích lũy làm lệch `est_pose`, robot chiếu các tia trúng tường/thùng hàng thật từ vị trí ước lượng sai $\to$ vẽ lệch vật cản vào hành lang/cửa ("tường ma"). A\* tin vào bản đồ méo đó nên quay đầu đi vòng hoặc dừng báo `NO PATH!` dù ngoài đời thật lối đi vẫn mở; hoặc với drift lớn hơn nữa, robot tin mình đang ở chỗ trống và lái thân thật đụng vào thùng hàng (`COLLISION`), gây trượt bánh làm drift càng nặng hơn.
+5. **Trình bày một lần thất bại.** Chạy `python main.py --seed 42 --noise 0.06 --odometry-only`. Đây là thử nghiệm tăng nhiễu lên 6% và tắt hiệu chỉnh bằng tường. Khi bánh xe trượt, encoder vẫn báo chuyển động. Sai số tích lũy làm robot chiếu tia từ tư thế sai. Trong lần chạy kiểm tra, robot báo đã đến vì ước lượng cách đích khoảng 5,8 cm nhưng tâm thật còn cách gần 7 m. Chỉ vào hai giá trị ở thẻ MAP & A* để giải thích tại sao bộ điều khiển ra lệnh dừng. Chạy lại cùng seed và mức nhiễu, bỏ `--odometry-only` để so sánh.
