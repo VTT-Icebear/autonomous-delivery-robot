@@ -31,10 +31,11 @@ def run(case):
     world = TrueWorld(seed)
     pose = world.get_start_pose()
     robot = Robot(pose, world.goal_cell, world.get_known_walls(), wall_correction=use_walls)
-    contacts = 0
+    contacts = scan_stops = 0
     for step in range(1, round(60 / config.DT) + 1):
         pose, _, _, hit, _ = advance(world, robot, pose, noise, auto=True)
         contacts += int(hit)
+        scan_stops += int(robot.last_scan_stop)  # post-motion replanning may change status
         if robot.status == "GOAL_REACHED":
             break  # NO_PATH can be transient while the grid is still changing.
 
@@ -43,7 +44,7 @@ def run(case):
                 status=robot.status, ticks=step, actual_m=round(actual, 6),
                 estimate_m=round(estimated, 6), within_12cm=int(actual <= config.GOAL_TOLERANCE),
                 in_cell=int(world_to_cell(pose.x, pose.y) == world.goal_cell),
-                hit_ticks=contacts, plans=robot.replan_count,
+                hit_ticks=contacts, scan_stop_ticks=scan_stops, plans=robot.replan_count,
                 false_cells=int(((robot.robot_map == config.CELL_OCCUPIED) & (world.true_grid == 0)).sum()))
 
 

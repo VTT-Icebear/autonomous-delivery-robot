@@ -17,6 +17,7 @@ Controls:
 - WASD / Arrows           : Manual wheel control (switches to Manual mode)
 - + / - / 0               : Adjust encoder noise alpha / toggle ideal (0.00)
 - L                       : Toggle 3D LiDAR rays
+- F                       : Switch wall correction and restart with the same seed and noise
 - R / N                   : Reset / New random seed
 - Space / Enter           : Pause-Resume / Single-step 1 tick while paused
 - Esc                     : Quit
@@ -56,7 +57,7 @@ from ursina.shaders import basic_lighting_shader
 import config
 from kinematics import wrap_angle
 from robot import Robot
-from simulation import advance, goal_distances
+from simulation import advance, drift_label, goal_distances
 from world import TrueWorld
 
 
@@ -110,7 +111,8 @@ def build_floor_texture(cols: int, rows: int, cell_px: int = 48) -> Texture:
     return Texture(img)
 
 
-def render_robot_minimap_image(world: TrueWorld, robot: Robot, cell_px: int = 12) -> Image.Image:
+def render_robot_minimap_image(world: TrueWorld, robot: Robot, cell_px: int = 12,
+                               show_path: bool = True) -> Image.Image:
     """Render Robot's 3-state Occupancy Grid + A* path + est_pose as a crisp RGBA PIL image."""
     w_px = robot.cols * cell_px
     h_px = robot.rows * cell_px
@@ -149,7 +151,7 @@ def render_robot_minimap_image(world: TrueWorld, robot: Robot, cell_px: int = 12
         draw.rectangle([x0, y0, x0 + cell_px - 5, y0 + cell_px - 5], outline=outline_c, width=2)
 
     # 3. Remaining A* planned path (vivid violet)
-    if robot.path_world and robot.waypoint_idx < len(robot.path_world):
+    if show_path and robot.path_world and robot.waypoint_idx < len(robot.path_world):
         pts = [m_to_px(robot.est_pose.x, robot.est_pose.y)] + [
             m_to_px(wx, wy) for wx, wy in robot.path_world[robot.waypoint_idx:]
         ]
@@ -172,6 +174,7 @@ def render_robot_minimap_image(world: TrueWorld, robot: Robot, cell_px: int = 12
 # ---------------------------------------------------------------------------
 class DeliveryRobot3DApp:
     CAMERA_MODES = ("ORBIT 3D", "CHASE CAM", "ROBOT POV", "TOP-DOWN 3D")
+    MINIMAP_INTERVAL = 4  # simulation ticks per refresh while driving
 
     def __init__(self, seed: int, noise_alpha: float, wall_correction: bool = True) -> None:
         self.seed = seed
@@ -193,6 +196,8 @@ class DeliveryRobot3DApp:
         # Fixed-timestep physics accumulator (exact DT = 0.02s!)
         self.sim_accum = 0.0
         self.anim_time = 0.0
+        self.peak_drift = 0.0
+        self._minimap_ticks = 0
 
         # Simulation state (reuses TrueWorld & Robot untouched!)
         self.world = TrueWorld(seed=self.seed)
@@ -592,7 +597,7 @@ class DeliveryRobot3DApp:
             parent=camera.ui,
             model="quad",
             color=rgb(15, 21, 32, 222),
-            scale=(0.45, 0.242),
+            scale=(0.49, 0.242),
             origin=(-0.5, 0.5),
             position=(tl.x + 0.018, tl.y - 0.018, 0.1),
         )
@@ -615,12 +620,12 @@ class DeliveryRobot3DApp:
             parent=camera.ui,
             model="quad",
             color=rgb(15, 21, 32, 212),
-            scale=(1.15, 0.046),
+            scale=(1.28, 0.046),
             origin=(-0.5, -0.5),
             position=(bl.x + 0.018, bl.y + 0.015, 0.1),
         )
         Text(
-            text="[Drag/Scroll] Orbit 3D  |  [C] Camera  |  [M] Auto/Manual  |  [WASD] Drive  |  [+/-/0] Noise  |  [L] Rays  |  [R/N] Reset/Seed  |  [Space] Pause",
+            text="[Drag/Scroll] Orbit  |  [C] Camera  |  [M] Auto  |  [WASD] Drive  |  [+/-/0] Noise  |  [F] Walls + reset  |  [L] Rays  |  [R/N] Reset/Seed  |  [Space/Enter] Pause/Step",
             position=(bl.x + 0.028, bl.y + 0.045),
             scale=0.64,
             color=rgb(178, 192, 212),
@@ -642,11 +647,9 @@ class DeliveryRobot3DApp:
             scale=0.78,
             color=rgb(56, 189, 248),
         )
-        init_img = render_robot_minimap_image(self.world, self.robot)
         self.minimap_quad = Entity(
             parent=camera.ui,
             model="quad",
-            texture=Texture(init_img, filtering=None),
             scale=(0.375, 0.300),
             position=(tr.x - 0.018 - card_w * 0.5, tr.y - 0.210, 0.0),
         )
@@ -663,6 +666,8 @@ class DeliveryRobot3DApp:
 
         if self.paused:
             status = "PAUSED"
+        elif self.robot.status == "POSE_INVALID":
+            status = "INVALID POSE"
         elif not self.auto_mode:
             status = "MANUAL"
         elif self.collided and self.robot.status == "NAVIGATING":
@@ -671,22 +676,33 @@ class DeliveryRobot3DApp:
             status = "ARRIVED (est.)" if self.robot.status == "GOAL_REACHED" else self.robot.status
 
         noise_str = "0.00 (IDEAL)" if self.noise_alpha <= 0.0 else f"{self.noise_alpha:.2f} ({int(round(self.noise_alpha * 100))}%)"
-        rem_m = self.robot.get_remaining_path_length()
-        path_str = "NO PATH!" if self.robot.status == "NO_PATH" else f"{rem_m:.2f} m"
+        if self.robot.status == "POSE_INVALID":
+            path_str = "Bad pose - R or WASD then M"
+        elif not self.auto_mode:
+            path_str = "Manual"
+        elif self.robot.status == "SCAN_STOP":
+            path_str = "Step blocked by scan"
+        elif self.robot.status == "NO_PATH":
+            path_str = "No path on map"
+        else:
+            path_str = f"{self.robot.get_remaining_path_length():.2f} m"
 
         est_d, real_d = goal_distances(self.true_pose, self.robot)
-        mode = "walls" if self.robot.wall_correction else "odo"
+        mode = "walls + odo" if self.robot.wall_correction else "odo only"
         self.hud_telemetry.text = (
             f"SEED #{self.seed}   |   STATUS: {status}\n"
             f"Camera: {self.CAMERA_MODES[self.cam_idx]}   |   Noise: {noise_str} [{mode}]\n"
             f"True : ({self.true_pose.x:4.2f}m, {self.true_pose.y:4.2f}m, {math.degrees(self.true_pose.theta):+5.1f} deg)\n"
             f"Est  : ({self.robot.est_pose.x:4.2f}m, {self.robot.est_pose.y:4.2f}m, {math.degrees(self.robot.est_pose.theta):+5.1f} deg)\n"
-            f"Drift: {pos_err * 1000:.1f} mm  |  dTheta: {ang_err:+.2f} deg\n"
+            f"Drift: {drift_label(pos_err)}  |  Peak: {drift_label(self.peak_drift)}  |  dTheta: {ang_err:+.2f} deg\n"
             f"Wheels: vL={self.last_v_l:+.2f}   vR={self.last_v_r:+.2f} m/s\n"
             f"A* Path: {path_str}   |   Replans: {self.robot.replan_count}\n"
             f"To G: est {est_d:.3f} m  |  true {real_d:.3f} m"
         )
 
+        if not refresh_minimap:
+            return
+        self._minimap_ticks = 0
         stats = self.robot.get_map_stats()
         total = max(1, stats["total"])
         explored_pct = 100.0 * (stats["free"] + stats["discovered_obs"]) / total
@@ -694,9 +710,8 @@ class DeliveryRobot3DApp:
             f"Explored: {explored_pct:3.0f}%  |  Free:{stats['free']}  Obs:{stats['discovered_obs']}  Unk:{stats['unknown']}"
         )
 
-        if refresh_minimap:
-            img = render_robot_minimap_image(self.world, self.robot)
-            self.minimap_quad.texture = Texture(img, filtering=None)
+        img = render_robot_minimap_image(self.world, self.robot, show_path=self.auto_mode)
+        self.minimap_quad.texture = Texture(img, filtering=None)
 
     # -----------------------------------------------------------------------
     # 6. Camera Rig (Orbit / Chase / Robot POV / Top-Down)
@@ -754,6 +769,7 @@ class DeliveryRobot3DApp:
         self.true_pose = self.world.get_start_pose()
         self.step_once = False
         self.sim_accum = 0.0
+        self.peak_drift = 0.0
         self.robot.reset(
             start_pose=self.true_pose,
             goal_cell=self.world.goal_cell,
@@ -773,18 +789,24 @@ class DeliveryRobot3DApp:
             application_quit()
         elif key == "space":
             self.paused = not self.paused
+            if self.paused and self._minimap_ticks:
+                self._update_hud(refresh_minimap=True)
         elif key == "enter" and self.paused:
             self.step_once = True
         elif key == "c":
             self.cam_idx = (self.cam_idx + 1) % len(self.CAMERA_MODES)
         elif key == "l":
             self.show_rays = not self.show_rays
+        elif key == "f":
+            self.robot.wall_correction = not self.robot.wall_correction
+            self.reset_episode()
         elif key == "m":
             self.auto_mode = not self.auto_mode
             if self.auto_mode:
                 if self.robot.status == "GOAL_REACHED":
                     self.robot.status = "NAVIGATING"
                 self.robot.plan_path(reason="Resumed Auto A*")
+            self._update_hud(refresh_minimap=True)
         elif key == "r":
             self.reset_episode()
         elif key == "n":
@@ -834,6 +856,9 @@ class DeliveryRobot3DApp:
             self.world, self.robot, self.true_pose, self.noise_alpha, self.auto_mode, manual
         )
         self.rays = self.robot.last_rays
+        est = self.robot.est_pose
+        self.peak_drift = max(self.peak_drift, math.hypot(est.x - self.true_pose.x, est.y - self.true_pose.y))
+        self._minimap_ticks += 1
 
         # Record floor trails
         if abs(self.true_pose.x - self.true_trail[-1][0]) + abs(self.true_pose.y - self.true_trail[-1][1]) > 0.04:
@@ -849,22 +874,26 @@ class DeliveryRobot3DApp:
         dt_real = min(time.dt, 0.08)
         self.anim_time += dt_real
 
-        ran_tick = False
+        # Frame rate and simulation rate can differ. Count actual physics ticks,
+        # but upload at most one texture per frame, including a multi-tick frame.
+        before = (self.auto_mode, self.robot.status, self.robot.replan_count)
+        single_step = self.step_once
         if self.step_once:
             self.step_once = False
             self._step_one_tick()
-            ran_tick = True
         elif not self.paused:
             self.sim_accum += dt_real
-            while self.sim_accum >= config.DT:
-                self.sim_accum -= config.DT
+            # Avoid dropping a tick when 0.08 - 3 * 0.02 rounds below 0.02.
+            ticks = int((self.sim_accum + 1e-12) / config.DT)
+            self.sim_accum = max(0.0, self.sim_accum - ticks * config.DT)
+            for _ in range(ticks):
                 self._step_one_tick()
-                ran_tick = True
 
         self._update_3d_overlays()
         self._update_camera(dt_real)
 
-        self._update_hud(refresh_minimap=ran_tick)
+        changed = before != (self.auto_mode, self.robot.status, self.robot.replan_count)
+        self._update_hud(refresh_minimap=single_step or changed or self._minimap_ticks >= self.MINIMAP_INTERVAL)
 
 
 def application_quit() -> None:

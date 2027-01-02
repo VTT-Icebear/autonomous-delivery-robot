@@ -10,6 +10,7 @@ Controls:
 - WASD / Arrows     : Manual wheel control
 - + / - / 0         : Adjust encoder noise alpha or toggle ideal (0.00)
 - L                 : Toggle laser rays visualization
+- F                 : Switch wall correction and restart with the same seed and noise
 - R                 : Reset robot, odometry, map & planner (same seed)
 - N                 : Generate a new random seed and reset
 - Space / Enter     : Pause-Resume / Single-step 1 tick while paused
@@ -114,6 +115,7 @@ def main() -> None:
         else:
             world.reset_encoder_rng()
         true_pose = world.get_start_pose()
+        renderer.peak_drift = 0.0
         robot.reset(
             start_pose=true_pose,
             goal_cell=world.goal_cell,
@@ -141,6 +143,9 @@ def main() -> None:
                     step_once = True
                 elif event.key == pygame.K_l:
                     show_rays = not show_rays
+                elif event.key == pygame.K_f:
+                    robot.wall_correction = not robot.wall_correction
+                    reset_episode()
                 elif event.key == pygame.K_m:
                     auto_mode = not auto_mode
                     if auto_mode:

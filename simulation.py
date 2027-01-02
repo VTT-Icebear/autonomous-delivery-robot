@@ -40,3 +40,9 @@ def goal_distances(pose: Pose, robot: Robot) -> tuple[float, float]:
     est = robot.est_pose
     return (math.dist((est.x, est.y), robot.goal_xy),
             math.dist((pose.x, pose.y), robot.goal_xy))
+
+
+def drift_label(metres: float) -> str:
+    """Show a small nonzero position error even when rounding would hide it."""
+    mm = metres * 1000
+    return "<0.1 mm" if 1e-9 < mm < 0.1 else f"{mm:.1f} mm"

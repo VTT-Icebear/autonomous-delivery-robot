@@ -18,7 +18,7 @@ import pygame.gfxdraw
 
 import config
 from kinematics import Pose, wrap_angle
-from simulation import goal_distances
+from simulation import drift_label, goal_distances
 from robot import RayMeasurement, Robot
 from world import TrueWorld
 
@@ -76,6 +76,7 @@ class Renderer:
         pygame.init()
         pygame.display.set_caption("Delivery Robot Studio — Autonomous Navigation (R1–R4)")
         self.screen = pygame.display.set_mode((config.WINDOW_W, config.WINDOW_H))
+        self.peak_drift = 0.0
 
         # Typography: Segoe UI for labels, Consolas for tabular numeric telemetry
         self.font_title = pygame.font.SysFont("segoeui", 16, bold=True)
@@ -389,8 +390,12 @@ class Renderer:
         # Status badge logic
         if paused:
             status_text, dot_col, pill_bg, pill_border = "PAUSED", config.COLOR_ACCENT_AMBER, (58, 43, 18), (180, 122, 24)
+        elif robot_status == "POSE_INVALID":
+            status_text, dot_col, pill_bg, pill_border = "INVALID POSE", config.COLOR_WARN, (72, 20, 24), (220, 56, 56)
         elif not auto_mode:
             status_text, dot_col, pill_bg, pill_border = "MANUAL", config.COLOR_PATH, (46, 26, 68), (147, 74, 214)
+        elif robot_status == "SCAN_STOP":
+            status_text, dot_col, pill_bg, pill_border = "SCAN STOP", config.COLOR_ACCENT_AMBER, (58, 43, 18), (180, 122, 24)
         elif robot_status == "NO_PATH":
             status_text, dot_col, pill_bg, pill_border = "NO PATH!", config.COLOR_WARN, (72, 20, 24), (220, 56, 56)
         elif robot_status == "GOAL_REACHED":
@@ -761,11 +766,14 @@ class Renderer:
         _draw_aa_circle(self.screen, comp_cx, comp_cy, 3, fill_color=config.COLOR_TEXT)
 
         pos_err = math.hypot(est_pose.x - true_pose.x, est_pose.y - true_pose.y)
+        self.peak_drift = max(self.peak_drift, pos_err)
+        peak = self.font_micro.render(f"Peak {drift_label(self.peak_drift)}", True, config.COLOR_TEXT_SUB)
+        self.screen.blit(peak, (x + w - 12 - peak.get_width(), card.top + 8))
         ang_err = math.degrees(wrap_angle(est_pose.theta - true_pose.theta))
         div_y = card.top + 120
         pygame.draw.line(self.screen, (32, 41, 56), (x + 12, div_y), (x + w - 12, div_y), 1)
         drift_col = config.COLOR_DRIFT_LINE if pos_err > 0.04 else config.COLOR_TEXT_SUB
-        drift_s = self.font_mono_sm.render(f"Drift {pos_err * 1000:.1f} mm | Δθ {ang_err:+.2f}°", True, drift_col)
+        drift_s = self.font_mono_sm.render(f"Drift {drift_label(pos_err)} | Δθ {ang_err:+.2f}°", True, drift_col)
         self.screen.blit(drift_s, (x + 12, div_y + 9))
 
     def _draw_card_kinematics(
@@ -863,10 +871,14 @@ class Renderer:
         self.screen.blit(rep_s, (x + w - rep_s.get_width() - 12, div_y + 8))
 
         # Path length / status line
-        if not auto_mode:
+        if robot.status == "POSE_INVALID":
+            p_txt, p_col = "Invalid pose: R or WASD then M", config.COLOR_WARN
+        elif not auto_mode:
             p_txt, p_col = "Manual control", config.COLOR_TEXT_SUB
+        elif robot.status == "SCAN_STOP":
+            p_txt, p_col = "Step blocked by range scan", config.COLOR_ACCENT_AMBER
         elif robot.status == "NO_PATH":
-            p_txt = "NO PATH TO GOAL!"
+            p_txt = "No path on current map"
             p_col = config.COLOR_WARN
         elif robot.status == "GOAL_REACHED":
             est_d, real_d = goal_distances(true_pose, robot)
@@ -892,11 +904,12 @@ class Renderer:
         controls = [
             ("M / Click", "Auto A* / Custom target"),
             ("WASD", "Manual wheel override"),
+            ("F", "Switch wall correction + reset"),
             ("+ / - / 0", "Encoder noise / Ideal"),
             ("L / R / N", "Rays / Reset / New seed"),
             ("Space / Ent", "Pause / Step 1 tick"),
         ]
-        cy = card.top + 33
+        cy = card.top + 29
         for key_txt, desc_txt in controls:
             ks = self.font_micro.render(key_txt, True, config.COLOR_TEXT)
             kw = max(22, ks.get_width() + 10)
@@ -906,7 +919,7 @@ class Renderer:
             self.screen.blit(ks, ks.get_rect(center=kr.center))
 
             self.screen.blit(self.font_label.render(desc_txt, True, config.COLOR_TEXT_SUB), (kr.right + 8, cy))
-            cy += 22
+            cy += 20
 
     def _draw_bipolar_bar(
         self,

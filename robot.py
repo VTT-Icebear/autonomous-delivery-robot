@@ -15,6 +15,7 @@ from typing import NamedTuple, Protocol, Sequence
 import numpy as np
 
 import config
+from grid import ray_cells
 from kinematics import (
     Pose,
     wrap_angle,
@@ -71,6 +72,7 @@ class Robot:
         self.robot_map: np.ndarray = self._init_occupancy_grid()
         self._evidence: np.ndarray = np.zeros((self.rows, self.cols), dtype=np.int8)
         self.last_rays: list[RayMeasurement] = []
+        self.last_scan_stop = False
         self._map_changed_since_plan: bool = True
 
         # R4: A* Path Planning & Replanning state
@@ -79,7 +81,7 @@ class Robot:
         self.waypoint_idx: int = 0
         self.replan_count: int = 0
         self.last_replan_reason: str = "Waiting to plan"
-        self.status: str = "NAVIGATING"  # NAVIGATING | GOAL_REACHED | NO_PATH
+        self.status = "NAVIGATING"
 
     def _init_occupancy_grid(self) -> np.ndarray:
         """Start with all cells UNKNOWN, then mark the known walls as OCCUPIED."""
@@ -95,6 +97,24 @@ class Robot:
 
     def _in_bounds(self, col: int, row: int) -> bool:
         return 0 <= col < self.cols and 0 <= row < self.rows
+
+    def _stop_planning(self, status: str, reason: str) -> None:
+        self.path_cells = []
+        self.path_world = []
+        self.waypoint_idx = 0
+        self.status = status
+        self.last_replan_reason = reason
+
+    def _check_estimate(self) -> bool:
+        """Reject impossible origins without guessing where the robot really is."""
+        col, row = self._world_to_cell(self.est_pose.x, self.est_pose.y)
+        if not self._in_bounds(col, row) or self.known_walls[row, col]:
+            self._stop_planning("POSE_INVALID", "Estimate in wall or off map")
+            return False
+        if self.status == "POSE_INVALID":
+            # Manual motion or a new wall observation restored a valid origin.
+            self.status = "NAVIGATING"
+        return True
 
     def reset(
         self,
@@ -116,6 +136,7 @@ class Robot:
         self.robot_map = self._init_occupancy_grid()
         self._evidence = np.zeros((self.rows, self.cols), dtype=np.int8)
         self.last_rays = []
+        self.last_scan_stop = False
         self._map_changed_since_plan = True
 
         self.path_cells = []
@@ -215,6 +236,47 @@ class Robot:
             pose.y += 0.5 * sum(corrections['y']) / len(corrections['y'])
         self.est_pose = pose
 
+    def _mapping_hit(self, rays: Sequence[RayMeasurement], index: int,
+                     dx: float, dy: float) -> tuple[int, int] | None:
+        """Use two nearby hits to distinguish a flat face from a corner.
+
+        A drifted row of hits can still agree on the orientation of a face.
+        This is only evidence for the map. It never corrects the pose.
+        """
+        ray = rays[index]
+        if not ray.hit:
+            return None
+        x = self.est_pose.x + ray.distance * dx
+        y = self.est_pose.y + ray.distance * dy
+        size = self.cell_size
+        margin = config.FACE_MARGIN
+        for other in (rays[index - 1], rays[(index + 1) % len(rays)]):
+            if not other.hit or other is ray:
+                continue
+            angle = self.est_pose.theta + other.rel_angle
+            nx, ny = math.cos(angle), math.sin(angle)
+            x2 = self.est_pose.x + other.distance * nx
+            y2 = self.est_pose.y + other.distance * ny
+            span_x, span_y = abs(x - x2), abs(y - y2)
+            # A vertical face has similar x values and a clear span in y.
+            # Both beams must approach from the same side of the face.
+            if span_x <= margin and 2 * margin < span_y < size and abs(dx) > 0.5 and dx * nx > 0:
+                row = math.floor(y / size)
+                if row != math.floor(y2 / size):
+                    return None
+                line = round((x + x2) / (2 * size))
+                return (line if dx > 0 else line - 1, row)
+            if span_y <= margin and 2 * margin < span_x < size and abs(dy) > 0.5 and dy * ny > 0:
+                col = math.floor(x / size)
+                if col != math.floor(x2 / size):
+                    return None
+                line = round((y + y2) / (2 * size))
+                return (col, line if dy > 0 else line - 1)
+
+        # A single reading still needs a close, unambiguous grid face.
+        face = self._surface_hit(ray)
+        return face.cell if face else None
+
     def update_map(
         self,
         rays: Sequence[RayMeasurement],
@@ -229,44 +291,42 @@ class Robot:
         self.last_rays = list(rays)
         if self.wall_correction:
             self._correct_from_walls(rays)
+        if not self._check_estimate():
+            return False  # Do not map a scan projected from inside a known wall.
 
-        free_cells: set[tuple[int, int]] = set()
+        ox, oy = self.est_pose.x, self.est_pose.y
+        est_col, est_row = self._world_to_cell(ox, oy)
+        free_cells = {(est_col, est_row)}
         hit_cells: set[tuple[int, int]] = set()
-
-        est_col, est_row = self._world_to_cell(self.est_pose.x, self.est_pose.y)
-        if self._in_bounds(est_col, est_row):
-            free_cells.add((est_col, est_row))
-
-        inv_cell = 1.0 / self.cell_size
-        cols = self.cols
-        rows = self.rows
         walls = self.known_walls.tolist()
-        ox = self.est_pose.x
-        oy = self.est_pose.y
-        base_theta = self.est_pose.theta
+        size = self.cell_size
+        margin = config.FACE_MARGIN
 
-        for ray in rays:
-            angle = base_theta + ray.rel_angle
-            cos_a = math.cos(angle)
-            sin_a = math.sin(angle)
+        for index, ray in enumerate(rays):
+            angle = self.est_pose.theta + ray.rel_angle
+            dx, dy = math.cos(angle), math.sin(angle)
+            hit_cell = self._mapping_hit(rays, index, dx, dy)
+            uncertain_cell = None
+            if ray.hit and hit_cell is None:
+                # The final cell of an unresolved hit is not evidence of free space.
+                uncertain_cell = self._world_to_cell(ox + ray.distance * dx, oy + ray.distance * dy)
 
-            face = self._surface_hit(ray) if ray.hit else None
-            hit_cell = face.cell if face else None
-            # Stop before an ambiguous endpoint. Never mark space behind
-            # a wall just because a drifted ray appears to pass through it.
-            limit = ray.distance - (config.FACE_MARGIN if ray.hit else 0)
-            r = step
-            while r < limit:
-                col = math.floor((ox + r * cos_a) * inv_cell)
-                row = math.floor((oy + r * sin_a) * inv_cell)
-                if not (0 <= col < cols and 0 <= row < rows) or walls[row][col]:
+            for col, row, entry, exit_ in ray_cells(ox, oy, dx, dy, ray.distance, step, size):
+                if not self._in_bounds(col, row) or walls[row][col] or (col, row) == uncertain_cell:
                     break
                 if (col, row) == hit_cell:
                     hit_cells.add(hit_cell)
                     break
-                free_cells.add((col, row))
-                r += step
+
+                # A ray barely clipping a corner is weak evidence. Require the
+                # midpoint of its segment inside this cell to clear every edge.
+                middle = (entry + exit_) / 2
+                fx = ox + middle * dx - col * size
+                fy = oy + middle * dy - row * size
+                if margin < fx < size - margin and margin < fy < size - margin:
+                    free_cells.add((col, row))
             else:
+                # The measured range can end just short of the inferred face.
                 if hit_cell is not None and self._in_bounds(*hit_cell):
                     hit_cells.add(hit_cell)
 
@@ -320,7 +380,7 @@ class Robot:
     # -----------------------------------------------------------------------
     def check_replan_reason(self) -> str | None:
         """Return a reason string if replanning is needed, otherwise None."""
-        if self.status == "GOAL_REACHED":
+        if self.status in ("GOAL_REACHED", "POSE_INVALID"):
             return None
 
         if self.status == "NO_PATH":
@@ -349,17 +409,15 @@ class Robot:
 
         Returns True if a path was found, False if no path exists.
         """
+        if not self._check_estimate():
+            return False
         start_cell = self._world_to_cell(self.est_pose.x, self.est_pose.y)
         self._map_changed_since_plan = False
         self.replan_count += 1
 
         cells = astar_plan(self.robot_map, start_cell, self.goal_cell)
         if cells is None:
-            self.path_cells = []
-            self.path_world = []
-            self.waypoint_idx = 0
-            self.status = "NO_PATH"
-            self.last_replan_reason = "No path exists!"
+            self._stop_planning("NO_PATH", "No route on current map")
             return False
 
         self.path_cells = cells
@@ -387,24 +445,72 @@ class Robot:
         return first_leg + path_length_metres(self.path_world, start_idx=self.waypoint_idx)
 
     # -----------------------------------------------------------------------
-    # R1 / R2 / R4: Wheel Control (strictly based on `self.est_pose`)
+    # R1–R4: Follow the planned path using the estimate and the latest scan
     # -----------------------------------------------------------------------
+    def _avoid_contact(self, left: float, right: float) -> tuple[float, float]:
+        """Steer away from close surfaces, then check one step in the robot frame."""
+        speed = (left + right) / 2
+        if speed <= 0:
+            return left, right  # A circular robot can turn in place.
+
+        # Lateral component of the repulsive field (Path Planning, slide 28).
+        # A hit on the left has positive sin(angle) and requests a right turn.
+        lateral = 0.0
+        clearance = config.ROBOT_RADIUS + config.STOP_CLEARANCE
+        for ray in self.last_rays:
+            if ray.hit and ray.distance < config.REPULSION_RANGE:
+                d = max(ray.distance, config.ROBOT_RADIUS)
+                lateral -= math.sin(ray.rel_angle) * (1 / d - 1 / config.REPULSION_RANGE) / d**2
+                # Inside the buffer, allow a step that increases the closest
+                # distance even if one oblique return gets slightly nearer.
+                clearance = min(clearance, d)
+        if lateral:
+            limit = config.OMEGA_MAX
+            turn = max(-limit, min(limit, config.REPULSION_GAIN * lateral))
+            omega = (right - left) / config.WHEELBASE_L
+            left, right = inverse_kinematics(speed, max(-limit, min(limit, omega + turn)))
+
+        # The scan is relative to the robot, so this check does not depend on
+        # the global pose estimate. Allow motion away from a nearby obstacle.
+        move = forward_kinematics(Pose(0, 0, 0), left, right)
+        reach = clearance + math.hypot(move.x, move.y)
+        for ray in self.last_rays:
+            if not ray.hit or ray.distance >= reach:
+                continue
+            x = ray.distance * math.cos(ray.rel_angle)
+            y = ray.distance * math.sin(ray.rel_angle)
+            if math.hypot(x - move.x, y - move.y) < clearance:
+                self.status = "SCAN_STOP"
+                self.last_scan_stop = True
+                return 0.0, 0.0
+        return left, right
+
     def compute_wheel_commands(
         self,
         auto_mode: bool = True,
         target_xy: tuple[float, float] | None = None,
         manual_cmd: tuple[float, float] | None = None,
     ) -> tuple[float, float, bool]:
-        """Compute desired wheel speeds (vL, vR) using ONLY `self.est_pose`.
+        """Compute wheel speeds from the estimated pose, plan and local scan.
 
         Returns:
             (v_l, v_r, custom_target_reached)
         """
+        # A scan stop applies to one command. Keep observing and retry the
+        # current path unless new evidence has caused A* to replace it.
+        self.last_scan_stop = False
+        if self.status == "SCAN_STOP":
+            self.status = "NAVIGATING"
+
         # 1. Manual keyboard override
         if manual_cmd is not None:
             v_des, omega_des = manual_cmd
             v_l, v_r = inverse_kinematics(v_des, omega_des)
             return v_l, v_r, False
+
+        # Keyboard motion is still available for manual recovery.
+        if self.status == "POSE_INVALID":
+            return 0.0, 0.0, False
 
         # 2. Custom clicked target override
         if target_xy is not None:
@@ -442,4 +548,5 @@ class Robot:
             goal_tolerance=config.STOP_RADIUS if is_final else config.WAYPOINT_TOLERANCE,
             slow_down=is_final,
         )
+        v_l, v_r = self._avoid_contact(v_l, v_r)
         return v_l, v_r, False

@@ -72,6 +72,11 @@ SENSOR_MAX_RANGE: float = 2.50       # Maximum sensor detection range (metres)
 FACE_MARGIN: float = 0.04            # metres: maximum accepted offset from a grid face
 SENSOR_RAY_STEP: float = 0.04        # Ray-marching step size (metres, << CELL_SIZE)
 
+# Local avoidance during A* driving. Distances are measured from the robot centre.
+REPULSION_RANGE: float = ROBOT_RADIUS + 0.04
+REPULSION_GAIN: float = 0.10
+STOP_CLEARANCE: float = 0.01         # extra space beyond the body for a predicted step
+
 # The same wheel-noise process is used with and without wall correction.
 ENCODER_NOISE_DEFAULT: float = 0.01
 
