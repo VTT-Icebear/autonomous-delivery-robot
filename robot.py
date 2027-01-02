@@ -10,13 +10,14 @@ STRICT SEPARATION RULE:
 from __future__ import annotations
 
 import math
-from typing import Protocol, Sequence
+from typing import NamedTuple, Protocol, Sequence
 
 import numpy as np
 
 import config
 from kinematics import (
     Pose,
+    wrap_angle,
     forward_kinematics,
     go_to_point_controller,
     inverse_kinematics,
@@ -32,6 +33,14 @@ class RayMeasurement(Protocol):
     hit: bool
 
 
+class SurfaceHit(NamedTuple):
+    cell: tuple[int, int]
+    axis: str       # x for a vertical face, y for a horizontal face
+    line: float     # coordinate of the grid line in metres
+    offset: float   # line minus the predicted endpoint coordinate
+    along: float    # coordinate parallel to the face
+
+
 class Robot:
     """Autonomous delivery robot maintaining odometry (R2), map (R3), and A* planner (R4)."""
 
@@ -40,7 +49,9 @@ class Robot:
         start_pose: Pose,
         goal_cell: tuple[int, int],
         known_walls: np.ndarray,
+        wall_correction: bool = True,
     ) -> None:
+        self.wall_correction = wall_correction
         self.rows, self.cols = known_walls.shape
         self.cell_size = config.CELL_SIZE
         self.goal_cell: tuple[int, int] = goal_cell
@@ -49,13 +60,13 @@ class Robot:
         # Known building walls (prior knowledge given by the assignment)
         self.known_walls: np.ndarray = known_walls.astype(np.uint8).copy()
 
-        # R2: Estimated pose updated strictly via wheel odometry
+        # R2: Wheel odometry predicts the pose. Optional wall readings refine it.
         self.est_pose: Pose = Pose(start_pose.x, start_pose.y, start_pose.theta)
         self.last_v_l_enc: float = 0.0
         self.last_v_r_enc: float = 0.0
 
         # R3: 3-state occupancy grid (CELL_UNKNOWN = -1, CELL_FREE = 0, CELL_OCCUPIED = 1)
-        # Plus a lightweight symmetric log-odds evidence counter [-10, +10] per cell so brief
+        # Plus a lightweight symmetric evidence counter [-10, +10] per cell so brief
         # grazing rays don't cause single-tick flickering while still marking real obstacles quickly.
         self.robot_map: np.ndarray = self._init_occupancy_grid()
         self._evidence: np.ndarray = np.zeros((self.rows, self.cols), dtype=np.int8)
@@ -138,6 +149,72 @@ class Robot:
     # -----------------------------------------------------------------------
     # R3: Occupancy Grid Mapping from Range Sensor Rays
     # -----------------------------------------------------------------------
+    def _surface_hit(self, ray: RayMeasurement) -> SurfaceHit | None:
+        """Estimate which cell face a hit enters, using only range and estimated pose.
+
+        Ignore glancing hits, where a small bearing error changes the target cell.
+        A corner or a point far from both grid lines gives no reliable face.
+        """
+        angle = self.est_pose.theta + ray.rel_angle
+        dx, dy = math.cos(angle), math.sin(angle)
+        x = self.est_pose.x + ray.distance * dx
+        y = self.est_pose.y + ray.distance * dy
+        size = self.cell_size
+        i, j = round(x / size), round(y / size)
+        ex, ey = i * size - x, j * size - y
+        if abs(ex) <= config.FACE_MARGIN < abs(ey) and abs(dx) > 0.15:
+            cell = (i if dx > 0 else i - 1, math.floor(y / size))
+            return SurfaceHit(cell, 'x', i * size, ex, y)
+        if abs(ey) <= config.FACE_MARGIN < abs(ex) and abs(dy) > 0.15:
+            cell = (math.floor(x / size), j if dy > 0 else j - 1)
+            return SurfaceHit(cell, 'y', j * size, ey, x)
+        return None
+
+    def _correct_from_walls(self, rays: Sequence[RayMeasurement]) -> None:
+        """Combine wheel prediction and observations of known straight walls.
+
+        Two hits on the same wall give a heading observation. A vertical wall
+        measures x and a horizontal wall measures y. Use equal weights and
+        keep the wheel prediction on axes without an observation.
+        """
+        groups = {}
+        for ray in rays:
+            face = self._surface_hit(ray) if ray.hit else None
+            if face is None:
+                continue
+            col, row = face.cell
+            if self._in_bounds(col, row) and self.known_walls[row, col]:
+                groups.setdefault((face.axis, face.line), []).append((face.along, face.offset, ray))
+
+        turns = []
+        for (axis, _), points in groups.items():
+            lo = min(points, key=lambda p: p[0])
+            hi = max(points, key=lambda p: p[0])
+            span = hi[0] - lo[0]
+            if span >= self.cell_size / 2:
+                tilt = math.atan2(hi[1] - lo[1], span)
+                turns.append(-tilt if axis == 'x' else tilt)
+
+        if not groups:
+            return
+        # Do not mutate the encoder-only prediction returned by update_odometry.
+        pose = Pose(self.est_pose.x, self.est_pose.y, self.est_pose.theta)
+        if turns:
+            pose.theta = wrap_angle(pose.theta + 0.5 * sum(turns) / len(turns))
+
+        corrections = {'x': [], 'y': []}
+        for (axis, line), points in groups.items():
+            for _, _, ray in points:
+                angle = pose.theta + ray.rel_angle
+                endpoint = (pose.x + ray.distance * math.cos(angle) if axis == 'x'
+                            else pose.y + ray.distance * math.sin(angle))
+                corrections[axis].append(line - endpoint)
+        if corrections['x']:
+            pose.x += 0.5 * sum(corrections['x']) / len(corrections['x'])
+        if corrections['y']:
+            pose.y += 0.5 * sum(corrections['y']) / len(corrections['y'])
+        self.est_pose = pose
+
     def update_map(
         self,
         rays: Sequence[RayMeasurement],
@@ -147,7 +224,11 @@ class Robot:
 
         Returns True if any cell state in `self.robot_map` changed.
         """
+        if step <= 0:
+            raise ValueError("Ray step must be positive")
         self.last_rays = list(rays)
+        if self.wall_correction:
+            self._correct_from_walls(rays)
 
         free_cells: set[tuple[int, int]] = set()
         hit_cells: set[tuple[int, int]] = set()
@@ -169,33 +250,25 @@ class Robot:
             cos_a = math.cos(angle)
             sin_a = math.sin(angle)
 
-            hit_cell: tuple[int, int] | None = None
-            if ray.hit:
-                hx = ox + ray.distance * cos_a
-                hy = oy + ray.distance * sin_a
-                if hx >= 0.0 and hy >= 0.0:
-                    hc = int(hx * inv_cell)
-                    hr = int(hy * inv_cell)
-                    if hc < cols and hr < rows:
-                        hit_cell = (hc, hr)
-                        hit_cells.add(hit_cell)
-
-            # Traverse ray strictly before the endpoint to mark traversed cells FREE
+            face = self._surface_hit(ray) if ray.hit else None
+            hit_cell = face.cell if face else None
+            # Stop before an ambiguous endpoint. Never mark space behind
+            # a wall just because a drifted ray appears to pass through it.
+            limit = ray.distance - (config.FACE_MARGIN if ray.hit else 0)
             r = step
-            limit = ray.distance
             while r < limit:
-                px = ox + r * cos_a
-                py = oy + r * sin_a
-                if px < 0.0 or py < 0.0:
+                col = math.floor((ox + r * cos_a) * inv_cell)
+                row = math.floor((oy + r * sin_a) * inv_cell)
+                if not (0 <= col < cols and 0 <= row < rows) or walls[row][col]:
                     break
-                col = int(px * inv_cell)
-                row = int(py * inv_cell)
-                if col >= cols or row >= rows:
-                    break
-                if hit_cell is not None and (col, row) == hit_cell:
+                if (col, row) == hit_cell:
+                    hit_cells.add(hit_cell)
                     break
                 free_cells.add((col, row))
                 r += step
+            else:
+                if hit_cell is not None and self._in_bounds(*hit_cell):
+                    hit_cells.add(hit_cell)
 
         # Remove hit cells from free_cells so a single scan is self-consistent,
         # and NEVER mark the robot's own current estimated cell as occupied.
@@ -219,8 +292,7 @@ class Robot:
             ev = min(10, int(self._evidence[row, col]) + 1)
             self._evidence[row, col] = ev
             cur = self.robot_map[row, col]
-            # Symmetric 1:1 log-odds: real crates hit every tick reach OCCUPIED in 3 ticks (0.06s),
-            # while minor sub-cell jitter on already-free corridors is rejected cleanly.
+            # Unknown cells need three net hits. Previously free cells need stronger evidence.
             if (cur == config.CELL_UNKNOWN and ev >= 3) or (cur == config.CELL_FREE and ev >= 5):
                 self.robot_map[row, col] = config.CELL_OCCUPIED
                 changed = True
@@ -359,7 +431,7 @@ class Robot:
         # Check arrival at Goal G (based on est_pose!)
         if is_final:
             dist_goal = math.hypot(active_wp[0] - self.est_pose.x, active_wp[1] - self.est_pose.y)
-            if dist_goal <= config.GOAL_TOLERANCE:
+            if dist_goal <= config.STOP_RADIUS:
                 self.status = "GOAL_REACHED"
                 self.last_replan_reason = "Goal reached (est.)"
                 return 0.0, 0.0, False
@@ -367,7 +439,7 @@ class Robot:
         v_l, v_r, _ = go_to_point_controller(
             self.est_pose,
             active_wp,
-            goal_tolerance=config.GOAL_TOLERANCE if is_final else config.WAYPOINT_TOLERANCE,
+            goal_tolerance=config.STOP_RADIUS if is_final else config.WAYPOINT_TOLERANCE,
             slow_down=is_final,
         )
         return v_l, v_r, False

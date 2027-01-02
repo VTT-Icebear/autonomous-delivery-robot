@@ -56,9 +56,10 @@ flowchart LR
 | [`kinematics.py`](kinematics.py) | `Pose`, `wrap_angle`, `forward_kinematics` (Midpoint/RK2), `inverse_kinematics` (proportional scaling), `go_to_point_controller` | **R1** |
 | [`world.py`](world.py) | `TrueWorld`: known building walls, deterministic seed-based obstacles, circle-grid collision, `read_encoders`, `cast_rays` | **R1 – R3** |
 | [`planner.py`](planner.py) | Self-written 8-connected A\* (`astar_plan`, Octile heuristic, strict no-corner-cutting) | **R4** |
-| [`robot.py`](robot.py) | `Robot`: wheel odometry (`est_pose`), 3-state occupancy grid (`unknown`/`free`/`occupied`) with symmetric log-odds filter, replanning & control | **R2 – R4** |
+| [`robot.py`](robot.py) | `Robot`: wheel odometry (`est_pose`), 3-state occupancy grid (`unknown`/`free`/`occupied`) with per-cell evidence counts and optional wall correction, replanning & control | **R2 – R4** |
 | [`renderer.py`](renderer.py) | 2D Pygame Split-Screen Dashboard (True World + Robot's Map + 4-card telemetry dock) | **Demo 2D** |
-| [`main.py`](main.py) | 2D entry point with explicit 1-tick loop: `SENSE → UPDATE BELIEF → PLAN → ACT → RENDER` | **Demo 2D** |
+| [`simulation.py`](simulation.py) | Shared sensor, map, planning and movement loop | **R1–R4** |
+| [`main.py`](main.py) | Pygame event loop and display | **Demo 2D** |
 | [`main_3d.py`](main_3d.py) | Optional 3D Ursina/Panda3D viewer reusing 100% of R1–R4 logic + live 2D mini-map HUD | **Demo 3D** |
 | [`docs/STUDY_GUIDE.md`](docs/STUDY_GUIDE.md) | Detailed Vietnamese explanation of all math, algorithms, and demo Q&A | **Docs** |
 
@@ -66,37 +67,48 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Create a virtual environment and install dependencies (Python 3.10–3.13)
+### 2D demo
 
-```powershell
+Use Python 3.10–3.13. The commands below use an activated virtual environment.
+On Windows activate with `.\.venv\Scripts\Activate.ps1`. On Linux or macOS use `source .venv/bin/activate`.
+
+```sh
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Activate the environment before continuing.
+python -m pip install -r requirements.txt
+python main.py --seed 42 --noise 0.01
 ```
 
-### 2. Run the simulation
+### Optional 3D demo
 
-**2D Split-Screen Dashboard (recommended for demo inspection):**
-```powershell
-.\.venv\Scripts\python.exe main.py --seed 42 --noise 0.01
+Use Python 3.12 or 3.13 for Ursina 9. The 3D requirements include the 2D dependencies.
+
+```sh
+python -m pip install -r requirements-3d.txt
+python main_3d.py --seed 42 --noise 0.01
 ```
 
-**3D Ursina Viewer (same R1–R4 engine, 4 camera views + live 2D mini-map):**
-```powershell
-.\.venv\Scripts\python.exe main_3d.py --seed 42 --noise 0.01
+## What to try
+
+| Scenario | Arguments for either viewer | What to watch |
+| --- | --- | --- |
+| Normal delivery | `--seed 42 --noise 0.01` | A* replans as crates appear. Compare the two distances to G. |
+| Ideal encoders | `--seed 42 --noise 0` | Both poses and rays refer to the same instant. |
+| Blocked layout | `--seed 3 --noise 0` | The robot stops when its grid offers no route. |
+| Drift demonstration | `--seed 42 --noise 0.06 --odometry-only` | Wheel drift shifts obstacles. Compare with the same seed and noise with wall correction enabled. |
+
+By default, encoders predict the pose. Hits consistent with known vertical or horizontal walls refine it by averaging the predicted and observed values. The robot receives only the bearing, range and hit flag of each ray. The sensor uses ideal geometry, so this correction can be unusually precise. It can fail if drift grows too large to associate hits with the right wall. The optional `--odometry-only` mode disables the pose correction while keeping range sensing for mapping.
+
+`ARRIVED (EST.)` means the estimate is within 6 cm of the goal centre. Evaluation uses the actual centre distance and a 12 cm radius. Both thresholds are project choices. The true distance is for display and tests only.
+
+## Reproduce the checks
+
+```sh
+python -m unittest -v
+python evaluate.py --count 200 --noise 0 0.01 > results.csv
 ```
 
----
-
-## Useful Demo Scenarios
-
-| Scenario | Command | What to Observe |
-| :--- | :--- | :--- |
-| **Clean autonomous run (1% realistic noise)** | `python main.py --seed 7 --noise 0.01` | Smooth obstacle discovery, replanning, visible slight drift, reaches `GOAL_REACHED`. |
-| **Ideal odometry baseline (`noise = 0`)** | `python main.py --seed 42 --noise 0` | Zero drift, 0 collisions, clear live replanning around newly detected crates. |
-| **No-path detection (`NO PATH!`)** | `python main.py --seed 3 --noise 0` | Explores blocked doorways, detects no path exists, stops cleanly with `vL = vR = 0`. |
-| **Odometry-drift failure case** | `python main.py --seed 42 --noise 0.06` | Accumulated heading/position drift causes shifted ray projections ("phantom walls"), misleading A\*. |
-
----
+Each case runs until estimated arrival or 60 simulated seconds. A separate grid flood checks connectivity after the run. Compare `reachable`, `status`, `actual_m`, `within_12cm`, and `hit_ticks` (steps with contact). Temporary `NO_PATH` states do not terminate a run.
 
 ## Interactive Controls
 

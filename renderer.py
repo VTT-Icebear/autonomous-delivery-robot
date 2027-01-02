@@ -18,6 +18,7 @@ import pygame.gfxdraw
 
 import config
 from kinematics import Pose, wrap_angle
+from simulation import goal_distances
 from robot import RayMeasurement, Robot
 from world import TrueWorld
 
@@ -260,22 +261,13 @@ class Renderer:
 
         self._draw_walls_on_surface(surf, walls)
 
-        self._draw_zone_pad(
-            surf,
-            self._cell_rect_local(*world.start_cell),
-            config.COLOR_START_BG,
-            config.COLOR_START_BORDER,
-            config.COLOR_START_TEXT,
-            "S",
-        )
-        self._draw_zone_pad(
-            surf,
-            self._cell_rect_local(*world.goal_cell),
-            config.COLOR_GOAL_BG,
-            config.COLOR_GOAL_BORDER,
-            config.COLOR_GOAL_TEXT,
-            "G",
-        )
+        # Preserve the occupancy colour under S/G, including a blocked goal.
+        for cell, letter, colour in ((world.start_cell, "S", config.COLOR_START_BORDER),
+                                     (world.goal_cell, "G", config.COLOR_GOAL_BORDER)):
+            rect = self._cell_rect_local(*cell).inflate(-3, -3)
+            pygame.draw.rect(surf, colour, rect, width=2, border_radius=5)
+            label = self.font_cell.render(letter, True, colour)
+            surf.blit(label, label.get_rect(center=rect.center))
 
         return surf
 
@@ -402,7 +394,7 @@ class Renderer:
         elif robot_status == "NO_PATH":
             status_text, dot_col, pill_bg, pill_border = "NO PATH!", config.COLOR_WARN, (72, 20, 24), (220, 56, 56)
         elif robot_status == "GOAL_REACHED":
-            status_text, dot_col, pill_bg, pill_border = "GOAL REACHED", config.COLOR_ACCENT_BLUE, (14, 52, 64), (36, 158, 198)
+            status_text, dot_col, pill_bg, pill_border = "ARRIVED (EST.)", config.COLOR_ACCENT_BLUE, (14, 52, 64), (36, 158, 198)
         elif collided:
             status_text, dot_col, pill_bg, pill_border = "COLLISION", config.COLOR_WARN, (64, 24, 28), (195, 58, 58)
         else:
@@ -717,7 +709,7 @@ class Renderer:
 
         self._draw_card_odometry(x1, y, w1, h, true_pose, robot.est_pose, collided)
         self._draw_card_kinematics(x2, y, w2, h, v_l, v_r, noise_alpha)
-        self._draw_card_map_planner(x3, y, w3, h, robot, auto_mode, show_rays)
+        self._draw_card_map_planner(x3, y, w3, h, robot, auto_mode, show_rays, true_pose)
         self._draw_card_controls(x4, y, w4, h)
 
     def _draw_card_odometry(
@@ -773,7 +765,7 @@ class Renderer:
         div_y = card.top + 120
         pygame.draw.line(self.screen, (32, 41, 56), (x + 12, div_y), (x + w - 12, div_y), 1)
         drift_col = config.COLOR_DRIFT_LINE if pos_err > 0.04 else config.COLOR_TEXT_SUB
-        drift_s = self.font_mono_sm.render(f"Drift: {pos_err:4.2f} m  |  Δθ: {ang_err:+5.1f}°", True, drift_col)
+        drift_s = self.font_mono_sm.render(f"Drift {pos_err * 1000:.1f} mm | Δθ {ang_err:+.2f}°", True, drift_col)
         self.screen.blit(drift_s, (x + 12, div_y + 9))
 
     def _draw_card_kinematics(
@@ -818,8 +810,10 @@ class Renderer:
         robot: Robot,
         auto_mode: bool,
         show_rays: bool,
+        true_pose: Pose,
     ) -> None:
-        card = self._draw_card(x, y, w, h, "MAP & A* PLANNER  (R3+R4)")
+        mode = "WALLS + ODOM" if robot.wall_correction else "ODOM ONLY"
+        card = self._draw_card(x, y, w, h, f"MAP & A*  /  {mode}")
         stats = robot.get_map_stats()
         total = max(1, stats["total"])
         free_n = stats["free"]
@@ -869,12 +863,15 @@ class Renderer:
         self.screen.blit(rep_s, (x + w - rep_s.get_width() - 12, div_y + 8))
 
         # Path length / status line
-        if robot.status == "NO_PATH":
+        if not auto_mode:
+            p_txt, p_col = "Manual control", config.COLOR_TEXT_SUB
+        elif robot.status == "NO_PATH":
             p_txt = "NO PATH TO GOAL!"
             p_col = config.COLOR_WARN
         elif robot.status == "GOAL_REACHED":
-            p_txt = "Arrived at Goal G (est.)"
-            p_col = config.COLOR_ACCENT_BLUE
+            est_d, real_d = goal_distances(true_pose, robot)
+            p_txt = f"G: est {est_d*100:.1f} / true {real_d*100:.1f} cm"
+            p_col = config.COLOR_ACCENT_BLUE if real_d <= config.GOAL_TOLERANCE else config.COLOR_WARN
         elif robot.path_world:
             rem_wp = max(0, len(robot.path_world) - robot.waypoint_idx)
             rem_m = robot.get_remaining_path_length()

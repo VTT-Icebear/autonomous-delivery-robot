@@ -70,7 +70,7 @@ def astar_plan(
         return None
     if not (0 <= gc < cols and 0 <= gr < rows):
         return None
-    if robot_map[gr, gc] == config.CELL_OCCUPIED:
+    if robot_map[sr, sc] == config.CELL_OCCUPIED or robot_map[gr, gc] == config.CELL_OCCUPIED:
         return None
     if start_cell == goal_cell:
         return [start_cell]
@@ -139,7 +139,9 @@ def path_is_blocked(
         c, r = path_cells[i]
         if not (0 <= c < cols and 0 <= r < rows) or robot_map[r, c] == config.CELL_OCCUPIED:
             return True
-        if i > start_idx:
+        # The edge INTO the current target is still being driven. Only
+        # inspect its two side cells, not the cell already left behind.
+        if i > 0:
             pc, pr = path_cells[i - 1]
             dc, dr = c - pc, r - pr
             if abs(dc) == 1 and abs(dr) == 1:

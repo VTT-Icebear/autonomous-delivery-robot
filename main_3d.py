@@ -56,6 +56,7 @@ from ursina.shaders import basic_lighting_shader
 import config
 from kinematics import wrap_angle
 from robot import Robot
+from simulation import advance, goal_distances
 from world import TrueWorld
 
 
@@ -75,6 +76,7 @@ def parse_args() -> argparse.Namespace:
         default=config.ENCODER_NOISE_DEFAULT,
         help="Wheel encoder noise alpha (default: 0.01; 0 for ideal)",
     )
+    parser.add_argument("--odometry-only", action="store_true", help="Disable wall corrections")
     return parser.parse_args()
 
 
@@ -171,7 +173,7 @@ def render_robot_minimap_image(world: TrueWorld, robot: Robot, cell_px: int = 12
 class DeliveryRobot3DApp:
     CAMERA_MODES = ("ORBIT 3D", "CHASE CAM", "ROBOT POV", "TOP-DOWN 3D")
 
-    def __init__(self, seed: int, noise_alpha: float) -> None:
+    def __init__(self, seed: int, noise_alpha: float, wall_correction: bool = True) -> None:
         self.seed = seed
         self.noise_alpha = max(0.0, min(config.ENCODER_NOISE_MAX, noise_alpha))
         self.saved_noise = self.noise_alpha if self.noise_alpha > 0.0 else config.ENCODER_NOISE_DEFAULT
@@ -191,7 +193,6 @@ class DeliveryRobot3DApp:
         # Fixed-timestep physics accumulator (exact DT = 0.02s!)
         self.sim_accum = 0.0
         self.anim_time = 0.0
-        self.minimap_tick_counter = 0
 
         # Simulation state (reuses TrueWorld & Robot untouched!)
         self.world = TrueWorld(seed=self.seed)
@@ -200,6 +201,7 @@ class DeliveryRobot3DApp:
             start_pose=self.true_pose,
             goal_cell=self.world.goal_cell,
             known_walls=self.world.get_known_walls(),
+            wall_correction=wall_correction,
         )
         self.last_v_l = 0.0
         self.last_v_r = 0.0
@@ -590,7 +592,7 @@ class DeliveryRobot3DApp:
             parent=camera.ui,
             model="quad",
             color=rgb(15, 21, 32, 222),
-            scale=(0.45, 0.228),
+            scale=(0.45, 0.242),
             origin=(-0.5, 0.5),
             position=(tl.x + 0.018, tl.y - 0.018, 0.1),
         )
@@ -666,20 +668,23 @@ class DeliveryRobot3DApp:
         elif self.collided and self.robot.status == "NAVIGATING":
             status = "COLLISION!"
         else:
-            status = self.robot.status
+            status = "ARRIVED (est.)" if self.robot.status == "GOAL_REACHED" else self.robot.status
 
         noise_str = "0.00 (IDEAL)" if self.noise_alpha <= 0.0 else f"{self.noise_alpha:.2f} ({int(round(self.noise_alpha * 100))}%)"
         rem_m = self.robot.get_remaining_path_length()
         path_str = "NO PATH!" if self.robot.status == "NO_PATH" else f"{rem_m:.2f} m"
 
+        est_d, real_d = goal_distances(self.true_pose, self.robot)
+        mode = "walls" if self.robot.wall_correction else "odo"
         self.hud_telemetry.text = (
             f"SEED #{self.seed}   |   STATUS: {status}\n"
-            f"Camera: {self.CAMERA_MODES[self.cam_idx]}   |   Noise: {noise_str}\n"
+            f"Camera: {self.CAMERA_MODES[self.cam_idx]}   |   Noise: {noise_str} [{mode}]\n"
             f"True : ({self.true_pose.x:4.2f}m, {self.true_pose.y:4.2f}m, {math.degrees(self.true_pose.theta):+5.1f} deg)\n"
             f"Est  : ({self.robot.est_pose.x:4.2f}m, {self.robot.est_pose.y:4.2f}m, {math.degrees(self.robot.est_pose.theta):+5.1f} deg)\n"
-            f"Drift: {pos_err:4.2f} m   |   dTheta: {ang_err:+5.1f} deg\n"
+            f"Drift: {pos_err * 1000:.1f} mm  |  dTheta: {ang_err:+.2f} deg\n"
             f"Wheels: vL={self.last_v_l:+.2f}   vR={self.last_v_r:+.2f} m/s\n"
-            f"A* Path: {path_str}   |   Replans: {self.robot.replan_count}"
+            f"A* Path: {path_str}   |   Replans: {self.robot.replan_count}\n"
+            f"To G: est {est_d:.3f} m  |  true {real_d:.3f} m"
         )
 
         stats = self.robot.get_map_stats()
@@ -747,6 +752,8 @@ class DeliveryRobot3DApp:
             self.world.reset_encoder_rng()
 
         self.true_pose = self.world.get_start_pose()
+        self.step_once = False
+        self.sim_accum = 0.0
         self.robot.reset(
             start_pose=self.true_pose,
             goal_cell=self.world.goal_cell,
@@ -820,29 +827,13 @@ class DeliveryRobot3DApp:
         return (v, omega) if active else None
 
     def _step_one_tick(self) -> None:
-        """Exact same 4-stage simulation tick as 2D main.py: SENSE -> UPDATE -> PLAN -> ACT."""
-        # STAGE 1: SENSE
-        v_l_enc, v_r_enc = self.world.read_encoders(self.last_v_l, self.last_v_r, noise_alpha=self.noise_alpha)
-        self.rays = self.world.cast_rays(self.true_pose)
-
-        # STAGE 2: UPDATE BELIEF (R2 Odometry + R3 Occupancy Grid)
-        self.robot.update_odometry(v_l_enc, v_r_enc, dt=config.DT)
-        self.robot.update_map(self.rays)
-
-        # STAGE 3: PLAN (R4 A* Planner & Replanning)
         manual = self._read_manual_keys()
         if manual is not None:
             self.auto_mode = False
-        if self.auto_mode:
-            reason = self.robot.check_replan_reason()
-            if reason is not None:
-                self.robot.plan_path(reason=reason)
-
-        # STAGE 4: ACT (R1 IK on est_pose -> TrueWorld FK + collision)
-        v_l_cmd, v_r_cmd, _ = self.robot.compute_wheel_commands(auto_mode=self.auto_mode, manual_cmd=manual)
-        self.true_pose, self.last_v_l, self.last_v_r, self.collided = self.world.step(
-            self.true_pose, v_l_cmd, v_r_cmd, dt=config.DT
+        self.true_pose, self.last_v_l, self.last_v_r, self.collided, _ = advance(
+            self.world, self.robot, self.true_pose, self.noise_alpha, self.auto_mode, manual
         )
+        self.rays = self.robot.last_rays
 
         # Record floor trails
         if abs(self.true_pose.x - self.true_trail[-1][0]) + abs(self.true_pose.y - self.true_trail[-1][1]) > 0.04:
@@ -873,13 +864,7 @@ class DeliveryRobot3DApp:
         self._update_3d_overlays()
         self._update_camera(dt_real)
 
-        refresh_mm = False
-        if ran_tick:
-            self.minimap_tick_counter += 1
-            if self.minimap_tick_counter >= 4:
-                self.minimap_tick_counter = 0
-                refresh_mm = True
-        self._update_hud(refresh_minimap=refresh_mm)
+        self._update_hud(refresh_minimap=ran_tick)
 
 
 def application_quit() -> None:
@@ -908,7 +893,7 @@ def main() -> None:
     args = parse_args()
     app = Ursina(size=(1280, 740), development_mode=False)
     window.update_aspect_ratio()
-    _SIM_INSTANCE = DeliveryRobot3DApp(seed=args.seed, noise_alpha=args.noise)
+    _SIM_INSTANCE = DeliveryRobot3DApp(seed=args.seed, noise_alpha=args.noise, wall_correction=not args.odometry_only)
     app.run()
 
 

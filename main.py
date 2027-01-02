@@ -1,11 +1,8 @@
 """Complete Autonomous Delivery Robot Simulation (R1, R2, R3 & R4).
 
-Walkthrough of ONE simulation tick (for live Demo explanation):
-    1. SENSE         : TrueWorld reads noisy wheel encoders & casts range-sensor rays.
-    2. UPDATE BELIEF : Robot updates `est_pose` (R2 Odometry) & `robot_map` (R3 Mapping).
-    3. PLAN          : If needed (initial or blocked by new obstacle), run A* on `robot_map` (R4).
-    4. ACT           : Robot computes (vL, vR) via IK on `est_pose` -> TrueWorld moves `true_pose` via FK (R1).
-    5. RENDER        : Draw True World, Robot's Map, both poses, rays, A* path, and Seed at once.
+See simulation.py for the shared loop. The initial observation prepares
+the first plan. Each movement ends with fresh sensors, map and plan so
+both poses and the displayed rays refer to the same instant.
 
 Controls:
 - M                 : Toggle Autonomous A* mode / Manual mode
@@ -32,6 +29,7 @@ import pygame
 import config
 from renderer import Renderer
 from robot import Robot
+from simulation import advance
 from world import TrueWorld
 
 
@@ -49,6 +47,7 @@ def parse_args() -> argparse.Namespace:
         default=config.ENCODER_NOISE_DEFAULT,
         help="Wheel encoder noise alpha (default: 0.01; 0 for ideal odometry)",
     )
+    parser.add_argument("--odometry-only", action="store_true", help="Disable wall corrections")
     return parser.parse_args()
 
 
@@ -88,6 +87,7 @@ def main() -> None:
         start_pose=true_pose,
         goal_cell=world.goal_cell,
         known_walls=world.get_known_walls(),
+        wall_correction=not args.odometry_only,
     )
     renderer = Renderer()
     clock = pygame.time.Clock()
@@ -106,7 +106,8 @@ def main() -> None:
 
     def reset_episode(new_seed: int | None = None) -> None:
         nonlocal seed, world, true_pose, rays, target_xy, true_trail, est_trail
-        nonlocal last_v_l, last_v_r, collided, auto_mode
+        nonlocal last_v_l, last_v_r, collided, auto_mode, step_once
+        step_once = False
         if new_seed is not None:
             seed = new_seed
             world = TrueWorld(seed=seed)
@@ -171,44 +172,19 @@ def main() -> None:
                     target_xy = clicked
                     auto_mode = False
 
-        # ===================================================================
-        # ONE SIMULATION TICK:  SENSE -> UPDATE BELIEF -> PLAN -> ACT
-        # ===================================================================
         if (not paused) or step_once:
             step_once = False
-
-            # --- STAGE 1: SENSE (TrueWorld produces noisy encoders & range rays) ---
-            v_l_enc, v_r_enc = world.read_encoders(last_v_l, last_v_r, noise_alpha=noise_alpha)
-            rays = world.cast_rays(true_pose)
-
-            # --- STAGE 2: UPDATE BELIEF (R2 Odometry & R3 Occupancy Grid) ---
-            robot.update_odometry(v_l_enc, v_r_enc, dt=config.DT)
-            robot.update_map(rays)
-
-            # --- STAGE 3: PLAN (R4 A* Planner & Replanning on robot_map) ---
-            keys = pygame.key.get_pressed()
-            manual = read_manual_keys(keys)
+            manual = read_manual_keys(pygame.key.get_pressed())
             if manual is not None:
                 auto_mode = False
                 target_xy = None
 
-            if auto_mode:
-                replan_reason = robot.check_replan_reason()
-                if replan_reason is not None:
-                    robot.plan_path(reason=replan_reason)
-
-            # --- STAGE 4: ACT (R1 IK on est_pose -> TrueWorld FK + Collision) ---
-            v_l_cmd, v_r_cmd, reached_custom = robot.compute_wheel_commands(
-                auto_mode=auto_mode,
-                target_xy=target_xy,
-                manual_cmd=manual,
+            true_pose, last_v_l, last_v_r, collided, reached_custom = advance(
+                world, robot, true_pose, noise_alpha, auto_mode, manual, target_xy
             )
+            rays = robot.last_rays
             if reached_custom:
                 target_xy = None
-
-            true_pose, last_v_l, last_v_r, collided = world.step(
-                true_pose, v_l_cmd, v_r_cmd, dt=config.DT
-            )
 
             # Record trails for visualization
             if abs(true_pose.x - true_trail[-1][0]) + abs(true_pose.y - true_trail[-1][1]) > 0.03:

@@ -202,6 +202,9 @@ class TrueWorld:
         an occupied cell (wall or hidden obstacle) or reaching `max_range`.
         Returns pure egocentric `(rel_angle, distance, hit)` readings.
         """
+        if step <= 0 or max_range <= 0 or num_rays <= 0:
+            raise ValueError("Ray count, range and step must be positive")
+        step = min(step, self.cell_size)
         readings: list[RayReading] = []
         inv_cell = 1.0 / self.cell_size
         cols = self.cols
@@ -220,25 +223,36 @@ class TrueWorld:
 
             hit = False
             hit_dist = max_range
-            r = step
-
-            while r <= max_range + 1e-9:
-                dist_now = r if r <= max_range else max_range
+            # Always include the last partial step (e.g. 2.48 -> 2.50 m).
+            previous_col = math.floor(ox * inv_cell)
+            previous_row = math.floor(oy * inv_cell)
+            dist_now = 0.0
+            while dist_now < max_range:
+                dist_now = min(dist_now + step, max_range)
                 px = ox + dist_now * cos_a
                 py = oy + dist_now * sin_a
-
-                if px < 0.0 or py < 0.0:
+                col, row = math.floor(px * inv_cell), math.floor(py * inv_cell)
+                if col == previous_col and row == previous_row:
+                    continue
+                # Locate the crossing(s) between two samples. A short step
+                # can cross BOTH a vertical and a horizontal grid line.
+                tx = ty = -math.inf
+                if col != previous_col:
+                    tx = (max(col, previous_col) * self.cell_size - ox) / cos_a
+                if row != previous_row:
+                    ty = (max(row, previous_row) * self.cell_size - oy) / sin_a
+                if col != previous_col and row != previous_row and tx != ty:
+                    # Check the sliver of the side cell before the diagonal cell.
+                    side_x, side_y = (col, previous_row) if tx < ty else (previous_col, row)
+                    if not (0 <= side_x < cols and 0 <= side_y < rows) or grid[side_y][side_x]:
+                        hit = True
+                        hit_dist = max(0.0, min(tx, ty))
+                        break
+                if not (0 <= col < cols and 0 <= row < rows) or grid[row][col]:
                     hit = True
-                    hit_dist = dist_now
+                    hit_dist = max(0.0, min(dist_now, max(tx, ty)))
                     break
-                col = int(px * inv_cell)
-                row = int(py * inv_cell)
-                if col >= cols or row >= rows or grid[row][col] == 1:
-                    hit = True
-                    hit_dist = dist_now
-                    break
-
-                r += step
+                previous_col, previous_row = col, row
 
             readings.append(RayReading(rel_angle=rel_angle, distance=hit_dist, hit=hit))
 

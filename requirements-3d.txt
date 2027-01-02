@@ -1,0 +1,4 @@
+-r requirements.txt
+# Optional 3D view requires Python 3.12 or later.
+ursina>=9.0.0
+Pillow>=10

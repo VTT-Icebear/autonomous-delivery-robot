@@ -44,7 +44,8 @@ K_V: float = 2.0               # Proportional gain for linear speed
 K_OMEGA: float = 3.2           # Proportional gain for angular rate
 ROTATE_THRESHOLD: float = 0.35 # rad (~20 deg): rotate in place if |angle_err| > this
 WAYPOINT_TOLERANCE: float = 0.10  # metres: advance to next intermediate A* waypoint
-GOAL_TOLERANCE: float = 0.12      # metres: stop when within this distance of Goal G
+GOAL_TOLERANCE: float = 0.12      # metres: evaluation radius around the centre of G
+STOP_RADIUS: float = 0.06         # stop on the estimate, leaving room for odometry error
 OFF_PATH_REPLAN_DIST: float = 0.85  # metres: trigger replan if robot drifts far off path
 
 # Manual keyboard test speeds (for testing R1 interactively)
@@ -68,10 +69,10 @@ CELL_OCCUPIED: int = 1
 
 SENSOR_NUM_RAYS: int = 24            # Number of range rays around the robot
 SENSOR_MAX_RANGE: float = 2.50       # Maximum sensor detection range (metres)
+FACE_MARGIN: float = 0.04            # metres: maximum accepted offset from a grid face
 SENSOR_RAY_STEP: float = 0.04        # Ray-marching step size (metres, << CELL_SIZE)
 
-# Default encoder noise (1% realistic optical wheel encoder error: visible drift yet
-# succeeds on most seeds; press '+' to raise to 3-10% and trigger dramatic failure cases!)
+# The same wheel-noise process is used with and without wall correction.
 ENCODER_NOISE_DEFAULT: float = 0.01
 
 # ---------------------------------------------------------------------------
